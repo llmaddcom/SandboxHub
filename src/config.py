@@ -16,12 +16,13 @@ import ipaddress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import urlsplit
 
 import yaml
 from loguru import logger
-from pydantic import TypeAdapter, ValidationError
+from pydantic import Field, TypeAdapter, ValidationError
+from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -65,25 +66,35 @@ SYSTEM_KNOBS: tuple[SystemKnob, ...] = (
     SystemKnob("work_area.image_code", "DOCKER_IMAGE_CODE_V2", "v2 code 实例镜像（须带 sandboxhub.api_auth=1）"),
     SystemKnob("work_area.image_ubuntu", "DOCKER_IMAGE_UBUNTU_V2", "v2 desktop 实例镜像（须带 sandboxhub.api_auth=1）"),
     SystemKnob("work_area.image_fs", "DOCKER_IMAGE_FS", "cr-fs 特权 sidecar 镜像"),
-    SystemKnob("work_area.max_per_role", "WORK_AREA_MAX_PER_ROLE", "每个数字人同时存活的实例上限"),
-    SystemKnob("work_area.max_per_user", "WORK_AREA_MAX_PER_USER", "每个用户同时存活的实例上限"),
-    SystemKnob("work_area.job_max_lifetime", "WORK_AREA_JOB_MAX_LIFETIME", "实例内单个后台 job 最长存活（秒，0=不限）"),
-    SystemKnob("work_area.max_live_jobs", "WORK_AREA_MAX_LIVE_JOBS", "实例内同时在跑的终端任务上限，满了拒绝新任务（0=不限）"),
     SystemKnob("work_area.jobs_wait_max", "WORK_AREA_JOBS_WAIT_MAX", "/v2/work-areas/{id}/jobs 长轮询单次最多等多久（秒，0=不限）"),
-    SystemKnob("work_area.job_ledger_retention", "WORK_AREA_JOB_LEDGER_RETENTION", "已结束任务在任务清单里保留多久（秒，0=不清理）"),
-    SystemKnob("work_area.job_log_retention", "WORK_AREA_JOB_LOG_RETENTION", "已结束任务的日志文件在实例里保留多久（秒，0=不清理）"),
     SystemKnob("work_area.idle_backstop_ttl", "WORK_AREA_IDLE_BACKSTOP_TTL", "Hub 兜底回收：无 API 往来超过此时长删实例（秒，0=关闭）"),
-    SystemKnob("work_area.idle_release_seconds", "WORK_AREA_IDLE_RELEASE_SECONDS", "平台侧空闲回收：回合结束且无后台 job 后空闲多久释放实例（秒，经 capabilities 下发给平台）"),
-    SystemKnob("work_area.soft_cap_bytes", "WORK_AREA_SOFT_CAP_BYTES", "工作区软上限（字节，平台在写类工具执行前检查，0=不限）"),
     SystemKnob("work_area.selftest_interval", "WORK_AREA_SELFTEST_INTERVAL", "隔离自检周期（秒）"),
     SystemKnob("work_area.inputs_cache_max_bytes", "INPUTS_CACHE_MAX_BYTES", "inputs blob 缓存总量上限（字节，0=不限）"),
     SystemKnob("work_area.unmount_grace_seconds", "ROLE_MOUNT_UNMOUNT_GRACE", "角色目录挂载引用归零后延迟卸载（秒）"),
     SystemKnob("work_area.list_max_files", "WORK_AREA_LIST_MAX_FILES", "工作区文件列表单次最多条目"),
     SystemKnob("work_area.usage_cache_seconds", "WORK_AREA_USAGE_CACHE_SECONDS", "工作区用量统计缓存（秒）"),
+    SystemKnob("host.max_instances", "HOST_MAX_INSTANCES", "整台宿主同时存活的 v2 实例数天花板（0=不封顶）"),
+    SystemKnob("host.ceiling_cpus", "HOST_CEILING_CPUS", "平台请求的单实例 CPU 核数天花板（0=不封顶）"),
+    SystemKnob("host.ceiling_memory_mb", "HOST_CEILING_MEMORY_MB", "平台请求的单实例内存天花板（MB，0=不封顶）"),
+    SystemKnob("host.ceiling_pids", "HOST_CEILING_PIDS", "平台请求的单实例进程数天花板（0=不封顶）"),
+    SystemKnob("host.ceiling_shm_mb", "HOST_CEILING_SHM_MB", "平台请求的单实例 /dev/shm 天花板（MB，0=不封顶）"),
+    SystemKnob("host.default_shm_mb", "HOST_DEFAULT_SHM_MB", "平台没给 shm_mb（或给 0）时实例 /dev/shm 的大小（MB，须大于 0）"),
 )
 SYSTEM_FIELDS: frozenset[str] = frozenset(k.field for k in SYSTEM_KNOBS)
-# 退役的 ENV：与系统键同名的旧覆盖口。启动期发现即告警并忽略（一个版本后删清单）。
-RETIRED_ENV_KEYS: frozenset[str] = SYSTEM_FIELDS
+# 挪到平台的产品限制（参数 P5a，SandboxHub#111）：改由后端随 acquire 下发（src/computer_policy.py）。
+MOVED_TO_PLATFORM_FIELDS: frozenset[str] = frozenset({
+    "WORK_AREA_MAX_PER_ROLE",
+    "WORK_AREA_MAX_PER_USER",
+    "WORK_AREA_JOB_MAX_LIFETIME",
+    "WORK_AREA_MAX_LIVE_JOBS",
+    "WORK_AREA_JOB_LEDGER_RETENTION",
+    "WORK_AREA_JOB_LOG_RETENTION",
+    "WORK_AREA_IDLE_RELEASE_SECONDS",
+    "WORK_AREA_SOFT_CAP_BYTES",
+})
+# 退役的 ENV：与系统键同名的旧覆盖口，以及挪到平台的旧键。启动期发现即告警并忽略（一个版本后删清单）；
+# 不列进来的话，.env 里残留的同名项会被 pydantic-settings 当成未知字段，Hub 起不来。
+RETIRED_ENV_KEYS: frozenset[str] = SYSTEM_FIELDS | MOVED_TO_PLATFORM_FIELDS
 
 _MISSING = object()
 # Docker 内置网络：没有内嵌 DNS 按名解析，网络策略在这些网络上不可用。
@@ -124,12 +135,15 @@ def _dig(data: dict[str, Any], key: str) -> Any:
     return body[name]
 
 
-def _coerce(annotation: Any, raw: Any) -> Any:
-    """按字段类型把 yaml 标量收敛成字段值；不合法抛 ValueError。"""
+def _coerce(field: FieldInfo, raw: Any) -> Any:
+    """按字段类型（含 ``ge`` 等约束）把 yaml 标量收敛成字段值；不合法抛 ValueError。"""
+    annotation = field.annotation
     if annotation is str:
         if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
             raise ValueError(f"期望字符串，得到 {type(raw).__name__}")
         return str(raw)
+    if field.metadata:
+        annotation = Annotated[(annotation, *field.metadata)]
     try:
         return TypeAdapter(annotation).validate_python(raw)
     except ValidationError as exc:
@@ -161,7 +175,7 @@ class _SystemYamlSource(PydanticBaseSettingsSource):
             if raw is None:
                 continue  # null = 显式沿用代码默认
             try:
-                out[knob.field] = _coerce(fields[knob.field].annotation, raw)
+                out[knob.field] = _coerce(fields[knob.field], raw)
             except ValueError as exc:
                 logger.warning(
                     "system.yaml 键 {} 值 {!r} 非法（{}），用代码默认 {!r}", knob.key, raw, exc, default
@@ -181,13 +195,14 @@ class _WithoutSystemKeys(PydanticBaseSettingsSource):
 
     def __call__(self) -> dict[str, Any]:
         values = self.inner()
-        retired = sorted(k for k in values if k in RETIRED_ENV_KEYS)
+        # 已不是字段的旧键（挪到平台的）由 dotenv 按小写原样带出，按大写比对
+        retired = sorted(k for k in values if k.upper() in RETIRED_ENV_KEYS)
         if retired:
             logger.warning(
                 "以下环境变量已退役（系统键只认 config/system.yaml，不再有 env 覆盖口），值被忽略：{}",
-                ", ".join(retired),
+                ", ".join(k.upper() for k in retired),
             )
-        return {k: v for k, v in values.items() if k not in RETIRED_ENV_KEYS}
+        return {k: v for k, v in values.items() if k.upper() not in RETIRED_ENV_KEYS}
 
 
 class Settings(BaseSettings):
@@ -276,21 +291,19 @@ class Settings(BaseSettings):
     DOCKER_IMAGE_CODE_V2: str = "sandbox-code:2026.11.17-1"
     DOCKER_IMAGE_UBUNTU_V2: str = "sandbox-ubuntu:2026.11.17-1"
     DOCKER_IMAGE_FS: str = "sandbox-fs:2026.11.10-1"
-    WORK_AREA_MAX_PER_ROLE: int = 0
-    WORK_AREA_MAX_PER_USER: int = 0
-    WORK_AREA_JOB_MAX_LIFETIME: int = 21600
-    WORK_AREA_MAX_LIVE_JOBS: int = 64
     WORK_AREA_JOBS_WAIT_MAX: int = 60
-    WORK_AREA_JOB_LEDGER_RETENTION: int = 86400
-    WORK_AREA_JOB_LOG_RETENTION: int = 0
     WORK_AREA_IDLE_BACKSTOP_TTL: int = 86400
-    WORK_AREA_IDLE_RELEASE_SECONDS: int = 900
-    WORK_AREA_SOFT_CAP_BYTES: int = 10 * 1024**3
     WORK_AREA_SELFTEST_INTERVAL: int = 600
     INPUTS_CACHE_MAX_BYTES: int = 20 * 1024**3
     ROLE_MOUNT_UNMOUNT_GRACE: int = 60
     WORK_AREA_LIST_MAX_FILES: int = 5000
     WORK_AREA_USAGE_CACHE_SECONDS: int = 15
+    HOST_MAX_INSTANCES: int = Field(default=0, ge=0)
+    HOST_CEILING_CPUS: float = Field(default=0.0, ge=0)
+    HOST_CEILING_MEMORY_MB: int = Field(default=0, ge=0)
+    HOST_CEILING_PIDS: int = Field(default=0, ge=0)
+    HOST_CEILING_SHM_MB: int = Field(default=0, ge=0)
+    HOST_DEFAULT_SHM_MB: int = Field(default=2048, gt=0)
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
 

@@ -11,6 +11,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Literal, Optional
 
+from src.computer_policy import InstanceLimits
+from src.protocol import SELF_EXCLUDE_MAX
+
 SandboxType = Literal["ubuntu", "code"]
 SandboxStatus = Literal["ready", "released"]
 # 网络策略二值（createrole#449 / SandboxHub#42）：allow=联网态网络，deny=隔离网。
@@ -37,8 +40,7 @@ V2_SELF_EXCLUDE = ("/.cr/**",)
 V2_SELF_HIDDEN = ("/self/.cr",)
 # 后端随 ``self`` 挂载附带的排除规则（#73）：相对角色空间根的目录子树，如 ``avatar/**``；
 # 开头的 ``/`` 可有可无（同样相对 /self 根）。只接受「字面路径」或「字面路径/**」，平台据此
-# 推出要隐藏的目录，保证列不出、也写不进。
-SELF_EXCLUDE_MAX = 16
+# 推出要隐藏的目录，保证列不出、也写不进。条数上限见 ``src/protocol.py`` 的 ``SELF_EXCLUDE_MAX``。
 _EXCLUDE_SEGMENT = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -139,6 +141,8 @@ class ManagedContainer:
     # v2 实例（按工作区分配）的标签与环境：v1 对账逻辑整体跳过 v2 容器，由 v2 对账处理。
     labels: dict[str, str] = field(default_factory=dict)
     api_token: str = ""  # v2 实例的每实例 API token（容器 env SANDBOX_API_TOKEN），用于重启恢复
+    # v2 实例实际在用的资源与任务上限（HostConfig + 任务 env 读回）；读不出为 None
+    limits: Optional[InstanceLimits] = None
 
     @property
     def is_v2(self) -> bool:
@@ -242,6 +246,10 @@ class WorkAreaInstance:
     mounts_held: bool = False
     # /tmp 是否绑定到工作区的宿主目录（请求带 tmp 规则时）；回收时据此决定要不要按规则清理
     tmp_bound: bool = False
+    # 实际在用的资源与任务上限（电脑策略，建容器时定下）；None = 读不出（旧版 Hub 建的实例）
+    limits: Optional[InstanceLimits] = None
+    # 最近一次 acquire 的策略回显（``effective_limits``，见 src/computer_policy.py ``report``）
+    effective_limits: Optional[dict] = None
     acquired_at: datetime = field(default_factory=lambda: datetime.now(tz=timezone.utc))
     last_active_at: datetime = field(default_factory=lambda: datetime.now(tz=timezone.utc))
 

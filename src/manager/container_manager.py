@@ -21,6 +21,7 @@ import docker.errors
 import httpx
 from loguru import logger
 
+from src.computer_policy import MIB, HostCapacity, InstanceLimits, JobLimits
 from src.config import settings
 from src.manager import layouts
 from src.models import (
@@ -45,6 +46,8 @@ _MOUNTED_LABEL = "sandboxhub.mounted"
 # env 注入容器标签：注入过调用方环境变量（可能含租户凭据）的容器，同挂载容器一样
 # 专属化——不入 warm pool、启动恢复不收养、release 即销毁（env 无法从运行中容器清除）。
 _ENV_LABEL = "sandboxhub.env-injected"
+# 内核进程号上限：电脑策略的 pids 超过它没有意义，按它截断
+PID_MAX_PATH = Path("/proc/sys/kernel/pid_max")
 # 网关容器标签：cr-host 不带 CONTAINER_LABEL（不是沙盒、不参与对账），单独标识。
 _GATEWAY_LABEL = "sandboxhub.gateway"
 # 容器内网络策略标记文件：环境变量不能热改，切网后写文件供镜像脚本 / MANIFEST 感知。
@@ -107,6 +110,7 @@ class ContainerManager:
     def __init__(self) -> None:
         self._docker = docker.from_env()
         self._inputs_cleanup_after = 0.0
+        self._capacity: Optional[HostCapacity] = None
 
     async def prune_input_views(self) -> None:
         if time.monotonic() < self._inputs_cleanup_after:
@@ -322,11 +326,14 @@ class ContainerManager:
                     except RuntimeError:
                         ip = ""
                 token = ""
+                limits = None
                 if c.labels.get(V2_LABEL) == "true":
-                    env = c.attrs.get("Config", {}).get("Env") or []
-                    token = next(
-                        (e.split("=", 1)[1] for e in env if e.startswith("SANDBOX_API_TOKEN=")), ""
+                    env = dict(
+                        e.split("=", 1) for e in c.attrs.get("Config", {}).get("Env") or [] if "=" in e
                     )
+                    token = env.get("SANDBOX_API_TOKEN", "")
+                    # 实例实际在用的上限：重启收养后与新请求比对，决定复用还是重建
+                    limits = InstanceLimits.from_container(c.attrs.get("HostConfig") or {}, env)
                 result.append(
                     ManagedContainer(
                         container_id=c.id,
@@ -340,6 +347,7 @@ class ContainerManager:
                         network=self._container_network(c),
                         labels=dict(c.labels),
                         api_token=token,
+                        limits=limits,
                     )
                 )
             except Exception as e:
@@ -785,6 +793,35 @@ class ContainerManager:
     async def wa_bridges(self) -> list[BridgeInfo]:
         return await asyncio.to_thread(self._wa_bridges_sync)
 
+    def _host_capacity_sync(self) -> HostCapacity:
+        info = self._docker.info()
+        cpus, memory = info.get("NCPU"), info.get("MemTotal")
+        try:
+            pid_max = int(PID_MAX_PATH.read_text().strip())
+        except (OSError, ValueError):
+            pid_max = 0
+        return HostCapacity(
+            cpus=float(cpus) if type(cpus) is int and cpus > 0 else 0.0,
+            memory_mb=memory // MIB if type(memory) is int and memory > 0 else 0,
+            pids=max(pid_max, 0),
+        )
+
+    async def host_capacity(self) -> HostCapacity:
+        """宿主实际能力（Docker 报的核数与内存、内核 pid_max）：电脑策略超过它就截断，不让建容器失败。
+
+        读到一次就缓存（宿主能力不变）；读不出返回全 0（不截断）并下次再试。Docker 与 Hub 同机
+        （实例的 bind 源都在本机），所以 pid_max 读本机。
+        """
+        if self._capacity is not None:
+            return self._capacity
+        try:
+            capacity = await asyncio.to_thread(self._host_capacity_sync)
+        except Exception as exc:
+            logger.warning(f"读取宿主能力失败，本次不按宿主能力截断电脑策略 | err={exc}")
+            return HostCapacity(cpus=0.0, memory_mb=0, pids=0)
+        self._capacity = capacity
+        return capacity
+
     def _image_labels_sync(self, image: str) -> Optional[dict]:
         try:
             return self._docker.images.get(image).labels or {}
@@ -800,18 +837,17 @@ class ContainerManager:
         sandbox_type: SandboxType,
         api_token: str,
         extra_env: Optional[dict[str, str]],
-        layout_version: int = 1,
-        hidden_roots: tuple[str, ...] = (),
+        layout_version: int,
+        hidden_roots: tuple[str, ...],
+        jobs: JobLimits,
     ) -> dict[str, str]:
         env = self._build_container_env(sandbox_type, extra_env)
         env.update(
             {
                 "SANDBOX_API_TOKEN": api_token,
                 **layouts.get(layout_version).env(),
-                "SANDBOX_JOB_MAX_LIFETIME": str(max(0, settings.WORK_AREA_JOB_MAX_LIFETIME)),
-                "SANDBOX_JOB_MAX_LIVE": str(max(0, settings.WORK_AREA_MAX_LIVE_JOBS)),
-                "SANDBOX_JOB_LEDGER_RETENTION": str(max(0, settings.WORK_AREA_JOB_LEDGER_RETENTION)),
-                "SANDBOX_JOB_LOG_RETENTION": str(max(0, settings.WORK_AREA_JOB_LOG_RETENTION)),
+                # 任务上限来自平台下发的电脑策略（0 = 不限）；排在调用方 env 之后，租户改不了
+                **jobs.env(),
             }
         )
         if hidden_roots and layout_version >= 2:
@@ -835,7 +871,7 @@ class ContainerManager:
         mount_layout: list[dict],
         extra_env: Optional[dict[str, str]],
         network: str,
-        limits: dict,
+        limits: InstanceLimits,
         layout_version: int = 1,
         hidden_roots: tuple[str, ...] = (),
         tmp_bound: bool = False,
@@ -876,10 +912,9 @@ class ContainerManager:
             detach=True,
             name=name,
             network=network,
-            shm_size="2g",
             extra_hosts={"host.docker.internal": "host-gateway"},
             environment=self._build_wa_env(
-                sandbox_type, api_token, extra_env, layout_version, hidden_roots
+                sandbox_type, api_token, extra_env, layout_version, hidden_roots, limits.jobs
             ),
             labels=labels,
             mounts=mounts,
@@ -887,12 +922,8 @@ class ContainerManager:
             security_opt=security_opt,
             # 不改容器工作目录：镜像入口依赖 WORKDIR（/app、/root）启动 app；终端初始 cwd 由 SANDBOX_CWD 决定
         )
-        if limits.get("memory_mb"):
-            run_kwargs["mem_limit"] = f"{int(limits['memory_mb'])}m"
-        if limits.get("cpus"):
-            run_kwargs["nano_cpus"] = int(float(limits["cpus"]) * 1e9)
-        if limits.get("pids"):
-            run_kwargs["pids_limit"] = int(limits["pids"])
+        # 资源上限（含 shm）来自平台下发的电脑策略，已按宿主天花板截断
+        run_kwargs.update(limits.docker_kwargs())
         dns = settings.dns_servers()
         if dns:
             run_kwargs["dns"] = dns

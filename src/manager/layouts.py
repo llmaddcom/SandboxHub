@@ -36,7 +36,6 @@ from src.models import V2_ROLE_TARGETS
 WORKSPACE_FILES = ("AGENTS.md",)
 # 不再下发的平台文件：早先单文件 bind 在宿主 work/ 里留下的空挂载点，取实例前清掉（#99）
 RETIRED_WORKSPACE_FILES = ("CLAUDE.md",)
-WORKSPACE_FILE_MAX_BYTES = 1024 * 1024
 
 
 @dataclass(frozen=True)

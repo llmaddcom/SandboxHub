@@ -4,9 +4,10 @@ v2 执行实例编排（ADR 0025）
 一个工作区（work_area_id）最多一个实例。实例 = 无特权容器 + bind 列表，目录布局按请求的
 ``layout_version`` 选 v1 或 v2（见 ``layouts.py``），两版并存；实例不跨布局复用。
 
-分配：自检不过 → 503；同工作区已有实例 → 体检后复用（形状不同且空闲则重建，忙则 409）；
-否则按每数字人 / 每用户上限占名额（超限 409 附占用者）后创建。释放即销毁容器，工作区保留。
-Hub 重启后从容器标签与 env 恢复在册记录与挂载引用。
+分配：自检不过 → 503；同工作区已有实例 → 体检后复用（形状不同且空闲则重建，忙则 409；电脑策略
+不同且空闲则重建，忙则保留旧实例、回显 ``applied=next_instance``）；否则按请求的每数字人 / 每用户
+配额与宿主天花板占名额（超限 409）后创建。释放即销毁容器，工作区保留。
+Hub 重启后从容器标签与 env 恢复在册记录与挂载引用，从 HostConfig 与任务 env 读回实际上限。
 """
 
 from __future__ import annotations
@@ -27,6 +28,14 @@ from typing import Optional
 import httpx
 from loguru import logger
 
+from src import protocol
+from src.computer_policy import (
+    ComputerLimits,
+    HostCeiling,
+    InstanceLimits,
+    report as limits_report,
+    resolve as resolve_limits,
+)
 from src.config import settings
 from src.manager.container_manager import Bind, ContainerManager
 from src.manager.fs_sidecar import FsSidecar, RoleMounts
@@ -62,6 +71,12 @@ from src.proxy.forwarder import SANDBOX_TOKEN_HEADER, close_client
 LAYOUT_VERSION = layouts.V1.version
 # 终端任务契约代次，经 /v2/capabilities 的 ``terminal_jobs`` 上报（SandboxHub#90）
 TERMINAL_JOBS_VERSION = 2
+# 电脑策略契约代次，经 ``computer_policy`` 上报（SandboxHub#111）：1 = 认识 acquire 的 limits.shm_mb、
+# jobs、quota，并回显 effective_limits
+COMPUTER_POLICY_VERSION = 1
+# 电脑策略变了但实例正忙：保留旧实例时随回显给出的说明
+_PENDING_REASON = "实例正在运行任务，仍按原值运行；新的电脑策略在下一台实例生效"
+_LIMIT_SCOPES = {"role": "数字人", "user": "用户", "host": "宿主"}
 # ``/jobs`` 长轮询等待期间多久观测一次容器（单次最多等多久见 work_area.jobs_wait_max）
 JOBS_POLL_INTERVAL = 1.0
 CWD = layouts.V1.cwd
@@ -96,7 +111,8 @@ class AcquireSpec:
     context: Optional[dict[str, str]] = None
     env: Optional[dict[str, str]] = None
     network_mode: NetworkMode = "allow"
-    limits: dict = field(default_factory=dict)
+    # 电脑策略（资源、任务、配额）：不认识这项能力的调用方不发，即全 0 = 不限（加宿主天花板兜底）
+    limits: ComputerLimits = field(default_factory=ComputerLimits)
     layout_version: int = LAYOUT_VERSION
     # 布局 v2：/workspace 根的只读平台文件（AGENTS.md）；None = 不变
     workspace_files: Optional[dict[str, str]] = None
@@ -283,6 +299,7 @@ class WorkAreaService:
             network_mode=network_mode,
             layout_version=version,
             tmp_bound=labels.get(TMP_BOUND_LABEL) == "true",
+            limits=c.limits,
         )
 
     async def _adopt(
@@ -340,23 +357,37 @@ class WorkAreaService:
                 # 终端任务契约代次（SandboxHub#90）：2 = detach / input / kill.by、任务清单带退出码
                 # 与结束原因、/jobs 支持 wait + since 长轮询、容量已满回 job_limit_reached
                 "terminal_jobs": TERMINAL_JOBS_VERSION,
+                # 电脑策略契约代次（SandboxHub#111）：acquire 收 limits/jobs/quota，回显 effective_limits
+                "computer_policy": COMPUTER_POLICY_VERSION,
+                # 协议上限：后端读它，不抄（src/protocol.py）
+                "protocol": protocol.report(
+                    jobs_wait_max=settings.WORK_AREA_JOBS_WAIT_MAX,
+                    list_max_files=settings.WORK_AREA_LIST_MAX_FILES,
+                ),
                 "cwd": CWD,
-                "limits": {
-                    "max_per_role": settings.WORK_AREA_MAX_PER_ROLE,
-                    "max_per_user": settings.WORK_AREA_MAX_PER_USER,
-                    "job_max_lifetime": settings.WORK_AREA_JOB_MAX_LIFETIME,
-                    "max_live_jobs": settings.WORK_AREA_MAX_LIVE_JOBS,
-                    "jobs_wait_max": settings.WORK_AREA_JOBS_WAIT_MAX,
-                    "job_ledger_retention": settings.WORK_AREA_JOB_LEDGER_RETENTION,
-                    "job_log_retention": settings.WORK_AREA_JOB_LOG_RETENTION,
-                    "idle_backstop_ttl": settings.WORK_AREA_IDLE_BACKSTOP_TTL,
-                    "idle_release_seconds": settings.WORK_AREA_IDLE_RELEASE_SECONDS,
-                    "soft_cap_bytes": settings.WORK_AREA_SOFT_CAP_BYTES,
-                },
+                "limits": self._unsent_limits(),
                 "instances": len(self.registry.list_all()),
             }
         )
         return data
+
+    @staticmethod
+    def _unsent_limits() -> dict:
+        """兼容块（给不认识 ``computer_policy`` 的后端）：调用方不下发电脑策略时实际执行的值。
+
+        空闲回收与工作区软上限归平台，Hub 不执行，不再上报（旧后端缺键时用它自己的默认值）。
+        """
+        unsent = ComputerLimits()
+        return {
+            "max_per_role": unsent.quota.max_per_role,
+            "max_per_user": unsent.quota.max_per_user,
+            "job_max_lifetime": unsent.jobs.max_lifetime_seconds,
+            "max_live_jobs": unsent.jobs.max_live,
+            "jobs_wait_max": settings.WORK_AREA_JOBS_WAIT_MAX,
+            "job_ledger_retention": unsent.jobs.ledger_retention_seconds,
+            "job_log_retention": unsent.jobs.log_retention_seconds,
+            "idle_backstop_ttl": settings.WORK_AREA_IDLE_BACKSTOP_TTL,
+        }
 
     async def run_selftest(self) -> dict:
         self._last_selftest = time.monotonic()
@@ -465,13 +496,18 @@ class WorkAreaService:
         self._require_safe(spec.sandbox_type)
         if spec.work_area_id in self._deleting:
             raise WorkAreaError(409, "work_area_deleting", "工作区正在删除")
+        wanted, reasons = resolve_limits(
+            spec.limits, HostCeiling.from_settings(settings), await self._manager.host_capacity()
+        )
         async with self._locks[spec.work_area_id]:
             if spec.work_area_id in self._deleting:
                 raise WorkAreaError(409, "work_area_deleting", "工作区正在删除")
             existing = self.registry.find_by_work_area(spec.work_area_id)
             if existing is not None:
-                reused = await self._try_reuse(existing, spec)
+                reused = await self._try_reuse(existing, spec, wanted)
                 if reused is not None:
+                    applied = "now" if reused.limits == wanted else "next_instance"
+                    self._record_limits(reused, spec, applied, reasons)
                     return reused, True
             instance = WorkAreaInstance(
                 sandbox_id=f"sb_{uuid.uuid4().hex[:16]}",
@@ -485,18 +521,20 @@ class WorkAreaService:
                 turn_id=spec.turn_id,
                 network_mode=spec.network_mode,
                 layout_version=spec.layout_version,
+                limits=wanted,
             )
             try:
                 await self.registry.reserve(
                     instance,
-                    max_per_role=settings.WORK_AREA_MAX_PER_ROLE,
-                    max_per_user=settings.WORK_AREA_MAX_PER_USER,
+                    max_per_role=spec.limits.quota.max_per_role,
+                    max_per_user=spec.limits.quota.max_per_user,
+                    max_instances=settings.HOST_MAX_INSTANCES,
                 )
             except LimitExceeded as exc:
                 raise WorkAreaError(
                     409,
                     f"{exc.scope}_limit",
-                    f"{'数字人' if exc.scope == 'role' else '用户'}同时使用电脑的实例已达上限 {exc.limit}",
+                    f"{_LIMIT_SCOPES[exc.scope]}同时使用电脑的实例已达上限 {exc.limit}",
                     limit=exc.limit,
                     holders=[h.holder() for h in exc.holders],
                 ) from exc
@@ -513,12 +551,30 @@ class WorkAreaService:
                 raise WorkAreaError(
                     503, "instance_start_failed", f"实例创建失败：{exc}"
                 ) from exc
+            self._record_limits(instance, spec, "now", reasons)
             return instance, False
 
+    def _record_limits(
+        self, instance: WorkAreaInstance, spec: AcquireSpec, applied: str, reasons: tuple[str, ...]
+    ) -> None:
+        """记下本次 acquire 的策略回显；Hub 侧任务台账的保留期跟随实例实际在用的值。"""
+        notes = reasons if applied == "now" else (*reasons, _PENDING_REASON)
+        instance.effective_limits = limits_report(
+            instance.limits, spec.limits.quota, applied=applied, reasons=notes
+        )
+        if instance.limits is not None:
+            self.jobs.set_retention(
+                instance.work_area_id, instance.limits.jobs.ledger_retention_seconds, time.time()
+            )
+
     async def _try_reuse(
-        self, existing: WorkAreaInstance, spec: AcquireSpec
+        self, existing: WorkAreaInstance, spec: AcquireSpec, wanted: InstanceLimits
     ) -> Optional[WorkAreaInstance]:
-        """可复用则就地更新并返回；需重建则销毁旧实例返回 None；忙则 409。"""
+        """可复用则就地更新并返回；需重建则销毁旧实例返回 None；形状不同且忙则 409。
+
+        电脑策略（``wanted``）不同：空闲则重建（``policy_changed``）；忙则照常复用，实例按原值继续跑，
+        由调用方回显 ``applied=next_instance``。
+        """
         if existing.user_id != spec.user_id or existing.role_id != spec.role_id:
             raise WorkAreaError(
                 409,
@@ -539,6 +595,12 @@ class WorkAreaService:
             and existing.mount_keys == tuple(sorted(m.key for m in spec.mounts))
             and {m.target for m in existing.mounts} == {m.target for m in spec.mounts}
         )
+        if healthy and same_shape and existing.limits != wanted:
+            activity = await self.activity(existing)
+            if activity.get("idle"):
+                logger.info(f"v2 实例重建 | id={existing.sandbox_id} | reason=policy_changed")
+                await self._discard(existing, "policy_changed")
+                return None
         if healthy and same_shape:
             try:
                 await self._ensure_mounts_alive(existing)
@@ -701,7 +763,7 @@ class WorkAreaService:
             tmp_bound=instance.tmp_bound,
             extra_env=spec.env or None,
             network=settings.wa_network_for_mode(spec.network_mode),
-            limits=spec.limits or {},
+            limits=instance.limits,
             layout_version=layout.version,
             hidden_roots=hidden_roots,
         )

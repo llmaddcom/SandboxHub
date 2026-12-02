@@ -146,29 +146,29 @@ def _inst(sid: str, wa: str, user: str = "u1", role: str = "r1") -> WorkAreaInst
 
 async def test_registry_limits_per_role_and_user():
     reg = WorkAreaRegistry()
-    await reg.reserve(_inst("s1", "w1"), max_per_role=2, max_per_user=3)
-    await reg.reserve(_inst("s2", "w2"), max_per_role=2, max_per_user=3)
+    await reg.reserve(_inst("s1", "w1"), max_per_role=2, max_per_user=3, max_instances=0)
+    await reg.reserve(_inst("s2", "w2"), max_per_role=2, max_per_user=3, max_instances=0)
     with pytest.raises(LimitExceeded) as ei:
-        await reg.reserve(_inst("s3", "w3"), max_per_role=2, max_per_user=3)
+        await reg.reserve(_inst("s3", "w3"), max_per_role=2, max_per_user=3, max_instances=0)
     assert ei.value.scope == "role" and ei.value.limit == 2
     assert {h.sandbox_id for h in ei.value.holders} == {"s1", "s2"}
     # 同用户换数字人：数字人名额够，用户名额 3 用完后才拒
-    await reg.reserve(_inst("s4", "w4", role="r2"), max_per_role=2, max_per_user=3)
+    await reg.reserve(_inst("s4", "w4", role="r2"), max_per_role=2, max_per_user=3, max_instances=0)
     with pytest.raises(LimitExceeded) as ei:
-        await reg.reserve(_inst("s5", "w5", role="r3"), max_per_role=2, max_per_user=3)
+        await reg.reserve(_inst("s5", "w5", role="r3"), max_per_role=2, max_per_user=3, max_instances=0)
     assert ei.value.scope == "user" and ei.value.limit == 3
     # 别的用户使用同一个数字人：名额按 (用户, 数字人) 计，不受影响
-    await reg.reserve(_inst("s6", "w6", user="u2"), max_per_role=2, max_per_user=3)
-    await reg.reserve(_inst("s7", "w7", user="u2"), max_per_role=2, max_per_user=3)
+    await reg.reserve(_inst("s6", "w6", user="u2"), max_per_role=2, max_per_user=3, max_instances=0)
+    await reg.reserve(_inst("s7", "w7", user="u2"), max_per_role=2, max_per_user=3, max_instances=0)
 
 
 async def test_registry_one_instance_per_work_area_and_release_frees_slot():
     reg = WorkAreaRegistry()
-    await reg.reserve(_inst("s1", "w1"), max_per_role=1, max_per_user=1)
+    await reg.reserve(_inst("s1", "w1"), max_per_role=1, max_per_user=1, max_instances=0)
     with pytest.raises(ValueError):
-        await reg.reserve(_inst("s2", "w1"), max_per_role=5, max_per_user=5)
+        await reg.reserve(_inst("s2", "w1"), max_per_role=5, max_per_user=5, max_instances=0)
     await reg.remove("s1")
-    await reg.reserve(_inst("s3", "w2"), max_per_role=1, max_per_user=1)
+    await reg.reserve(_inst("s3", "w2"), max_per_role=1, max_per_user=1, max_instances=0)
     assert reg.find_by_work_area("w2").sandbox_id == "s3"
     assert reg.find_by_work_area("w1") is None
 
@@ -176,7 +176,7 @@ async def test_registry_one_instance_per_work_area_and_release_frees_slot():
 async def test_registry_zero_limit_means_unlimited():
     reg = WorkAreaRegistry()
     for i in range(5):
-        await reg.reserve(_inst(f"s{i}", f"w{i}"), max_per_role=0, max_per_user=0)
+        await reg.reserve(_inst(f"s{i}", f"w{i}"), max_per_role=0, max_per_user=0, max_instances=0)
     assert len(reg.list_all()) == 5
 
 
@@ -491,11 +491,12 @@ def test_v2_self_extra_exclude_rules_hidden_dirs_and_key():
 
 
 def test_build_wa_env_merges_instance_hidden_roots():
+    from src.computer_policy import JobLimits
     from src.manager.container_manager import ContainerManager
 
     manager = ContainerManager.__new__(ContainerManager)
     manager._build_container_env = lambda sandbox_type, extra_env: {}
-    env = manager._build_wa_env("code", "tok", None, 2, ("/self/.cr", "/self/avatar"))
+    env = manager._build_wa_env("code", "tok", None, 2, ("/self/.cr", "/self/avatar"), JobLimits())
     assert env["SANDBOX_HIDDEN_ROOTS"] == "/self/.cr:/self/avatar"
-    v1 = manager._build_wa_env("code", "tok", None, 1, ("/self/avatar",))
+    v1 = manager._build_wa_env("code", "tok", None, 1, ("/self/avatar",), JobLimits())
     assert "SANDBOX_HIDDEN_ROOTS" not in v1
