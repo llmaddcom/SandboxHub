@@ -251,11 +251,11 @@ curl -X POST http://localhost:8088/v1/sandboxes/sb_abc123/proxy/api/terminal/kil
 ```
 
 `status` 取值 `running | exited | killed`；`kill_reason` 为 `timeout`、`kill:<SIG>` 或 `restart`。
-多个 job 可并行。请求体 `session` 字段指定对话会话 → 容器内同名 tmux session（缺省 `default`），同会话的 job 共享 cwd / 导出环境并可用 `tmux send-keys / capture-pane / kill-window -t <job_id>` 互相交互，不同会话互不可见。活跃窗口上限为 `work_area.max_live_jobs`（默认 64，`0` = 不限）；提交前先清理已完成窗口，容量满时 `execute` 回 `409 {"detail": {"code": "job_limit_reached", "limit", "running", "message"}}`，已有任务继续运行。`GET /api/terminal/activity` 返回 `running_jobs`、`live_panes` 与 `marked_processes`（运行中的长驻进程计入 `running_jobs`，并单列 `running_procs`，见下文）。job 向后代继承不含敏感信息的内部标记，扫描 `/proc` 时可识别 `nohup`、后台 `&`、`setsid` 后仍存活的用户进程，不依赖父 shell 或已剪枝的 job 记录；标记不进入跨 job 的环境状态，zombie 不计数。仅三个计数均明确为零才允许闲置回收；进程不可读、字段缺失、探测失败或旧镜像不支持时保守保留。同一响应还带任务来源台账（供 v2 `GET /v2/work-areas/{id}/jobs`）：`jobs`（`job_id`、`session_id`、`turn_id`、`started_at`、`ended_at`，epoch 秒；另带 `exit_code`、`kill_reason`、`killed_by`、`detached`，结果随日志落盘为 `<job_id>.result`）与 `unattributed_live`（存活却无来源记录的 job）；窗口结束且不再有带标记的后代进程时记结束时间（约每秒追踪一次）。
+多个 job 可并行。请求体 `session` 字段指定对话会话 → 容器内同名 tmux session（缺省 `default`），同会话的 job 共享 cwd / 导出环境并可用 `tmux send-keys / capture-pane / kill-window -t <job_id>` 互相交互，不同会话互不可见。活跃窗口上限为电脑策略的 `jobs.max_live`（v2 随 acquire 下发，`0` = 不限，见下文「电脑策略与协议上限」）；提交前先清理已完成窗口，容量满时 `execute` 回 `409 {"detail": {"code": "job_limit_reached", "limit", "running", "message"}}`，已有任务继续运行。`GET /api/terminal/activity` 返回 `running_jobs`、`live_panes` 与 `marked_processes`（运行中的长驻进程计入 `running_jobs`，并单列 `running_procs`，见下文）。job 向后代继承不含敏感信息的内部标记，扫描 `/proc` 时可识别 `nohup`、后台 `&`、`setsid` 后仍存活的用户进程，不依赖父 shell 或已剪枝的 job 记录；标记不进入跨 job 的环境状态，zombie 不计数。仅三个计数均明确为零才允许闲置回收；进程不可读、字段缺失、探测失败或旧镜像不支持时保守保留。同一响应还带任务来源台账（供 v2 `GET /v2/work-areas/{id}/jobs`）：`jobs`（`job_id`、`session_id`、`turn_id`、`started_at`、`ended_at`，epoch 秒；另带 `exit_code`、`kill_reason`、`killed_by`、`detached`，结果随日志落盘为 `<job_id>.result`）与 `unattributed_live`（存活却无来源记录的 job）；窗口结束且不再有带标记的后代进程时记结束时间（约每秒追踪一次）。
 
 **后台任务（SandboxHub#90）**：调用方不再等的 job 称为 detached——`execute` 带 `"background": true`（立即返回；不带 `wait` 时按 `wait=0`，不走旧契约的阻塞），或对在跑的 job 调 `POST /api/terminal/detach {"job_id"}`（幂等，已结束的无操作）。detached 的 job 结束时**不回写**会话的 cwd / 导出环境（否则会盖掉之后前台命令留下的状态），前台跑完的照旧回写。`POST /api/terminal/input {"job_id", "text", "enter": true, "cursor"?}` 把 `text` 按字面输入到在跑 job 的终端（不解释按键名），`enter` 为真时再按回车，返回输入之后的增量输出；job 不存在回 404，已结束回 409。`kill` 可带 `by`（`model` | `user` | `platform`），记为 job 的 `killed_by`（先到先得）。job 响应都带 `exit_code`、`kill_reason`、`killed_by`、`ended_at`（epoch 秒，job 或其带标记的后代可能还在跑时为 `null`）与 `detached`。
 
-v2 的 `GET /v2/work-areas/{id}/jobs` 每条任务同样带这四个结果字段；实例停止或删除时仍未结束、也没有退出码与原因的任务记 `kill_reason: "instance_gone"`。响应带 `cursor`；`?wait=<秒>&since=<cursor>` 为长轮询：`since` 之后有任务结束即返回，否则等满 `wait`（上限 `work_area.jobs_wait_max`，默认 60，`0` = 不限），不带 `wait` 时立即返回。`GET /v2/capabilities` 以 `terminal_jobs: 2` 标识这一代契约，并在 `limits` 里上报生效值：`max_live_jobs`、`jobs_wait_max`、`job_ledger_retention`（已结束任务在清单里保留多久，默认 86400，`0` = 不清理）、`job_log_retention`（已结束任务的日志文件保留多久，默认 0 = 不清理）、`job_max_lifetime`。这些键都在 `config/system.yaml` 的 `work_area.*`。
+v2 的 `GET /v2/work-areas/{id}/jobs` 每条任务同样带这四个结果字段；实例停止或删除时仍未结束、也没有退出码与原因的任务记 `kill_reason: "instance_gone"`。响应带 `cursor`；`?wait=<秒>&since=<cursor>` 为长轮询：`since` 之后有任务结束即返回，否则等满 `wait`（上限 `work_area.jobs_wait_max`，默认 60，`0` = 不限，经 `protocol.jobs_feed.wait_max_seconds` 上报），不带 `wait` 时立即返回。`GET /v2/capabilities` 以 `terminal_jobs: 2` 标识这一代契约。任务存活上限、在跑数、清单与日志保留期由电脑策略的 `jobs` 块随 acquire 下发（默认全 0 = 不限）。
 
 `POST /api/file/view` 支持 `max_chars`（默认 16000）与 `column`（默认 0）。返回 `path`、`next_offset`、`next_column`、`truncated` 与 `total_lines`；后者仅读到文件末尾时可知，否则为 null。按返回位置继续，超长单行可能仍在同一 `next_offset`，须同时传回 `next_column`。读取在后台线程中逐片进行，不将整文件载入内存；页正文不再叠加固定截断，调用方也应保留该分页结果。旧客户端仍可从正文末尾取得准确续读参数。二进制文件（前 8 KiB 含 NUL 字节，或是 zip/OLE2/PDF 文件头）直接返回 400，`detail` 为 `查看文件失败: binary_file: <路径> 是二进制文件，不能按文本查看（codec can't decode）`，不再返回带行号的乱码。
 
@@ -290,7 +290,7 @@ curl -X POST http://localhost:8088/v1/sandboxes/sb_abc123/proxy/api/terminal/exe
 **proc** 运行（SandboxHub#52）。容器内应用直接持有它们的管道（不经 tmux / PTY，不清洗输出）：stdin
 可写（有背压）、可关闭，stdout 与 stderr **分开、逐字节原样**写入追加日志，按绝对字节偏移读取。
 proc 属于应用而不属于启动它的请求：调用方断线、长轮询被取消、后端重启都不影响它——按 `proc_id`
-（或按 `name` 查到）重新接上，从自己的游标续读即可。**没有存活上限**（不套用 `job_max_lifetime`），
+（或按 `name` 查到）重新接上，从自己的游标续读即可。**没有存活上限**（不套用 `jobs.max_lifetime_seconds`），
 由调用方回收。经 v2 时下面每个调用都走 `/v2/sandboxes/{id}/proxy/...` 并带 `X-API-Key`。
 
 ```bash
@@ -411,7 +411,7 @@ Ubuntu 容器对外暴露 40+ REST 接口和 30+ MCP 工具，主要分类：
 | `sandbox.file_upload_max_bytes` | `0` | 容器上传单文件业务上限（字节），0=不限；新建容器生效 |
 | `reconcile.interval` | `60` | 周期对账间隔（秒） |
 | `reconcile.orphan_grace_seconds` | `300` | 孤儿容器创建宽限（秒） |
-| `proxy.read_timeout` / `proxy.connect_timeout` | `330` / `10` | 代理转发超时（秒）；读超时须大于终端单次请求最长时长（旧契约 `timeout` 上限 300s；job 契约 `wait` 上限 120s） |
+| `proxy.read_timeout` / `proxy.connect_timeout` | `330` / `10` | 代理转发超时（秒）；读超时须大于容器单次请求最长时长（`protocol.terminal.timeout_max_seconds`，300）+ 10 秒，不满足 Hub 拒绝启动 |
 | `workspace.mount_enabled` | `true` | 工作区挂载总开关 |
 | `workspace.rclone_vfs_cache_mode` | `full` | rclone VFS 缓存模式；`full` 避免写回窗口内 rename-over 报 EIO（issue #9） |
 | `workspace.rclone_vfs_cache_max_size` | `2G` | VFS 本地缓存清理目标，不是单文件/云盘上限；打开或待回写文件可超过 |
@@ -422,9 +422,19 @@ Ubuntu 容器对外暴露 40+ REST 接口和 30+ MCP 工具，主要分类：
 系统键声明在 `src/config.py` 的 `SYSTEM_KNOBS`，`tests/unit/test_system_config.py` 对账 yaml 不缺不多。
 机器差异（GPU 机 vs 开发机的镜像名 / 预热数）走分支或 PR，不走现场 env。
 
-容量口径：Hub 创建容器时没有设置 `mem_limit`、CPU、PID 或 `storage_opt` 硬配额；`shm_size=2g` 仅指定 `/dev/shm`，不限制工作盘大小。`rclone_vfs_cache_max_size=2G` 保留为缓存清理目标，打开及待回写文件不可安全驱逐，实际占用可暂时超出该值，详见 [rclone VFS 文档](https://rclone.org/commands/rclone_mount/#vfs-file-caching)。角色云盘的业务配额由上游管理，物理容量由 Docker 数据盘、multipart 暂存盘与 MinIO 决定。看到 ENOSPC/EDQUOT 时应定位对应存储或扩容，而不是把缓存设成无限。
+容量口径：v1 容器没有设置 `mem_limit`、CPU、PID 或 `storage_opt` 硬配额，`shm_size=2g` 仅指定 `/dev/shm`；v2 实例的内存、CPU、PID 与 `/dev/shm` 由平台随 acquire 下发（见下文），都不限制工作盘大小。`rclone_vfs_cache_max_size=2G` 保留为缓存清理目标，打开及待回写文件不可安全驱逐，实际占用可暂时超出该值，详见 [rclone VFS 文档](https://rclone.org/commands/rclone_mount/#vfs-file-caching)。角色云盘的业务配额由上游管理，物理容量由 Docker 数据盘、multipart 暂存盘与 MinIO 决定。看到 ENOSPC/EDQUOT 时应定位对应存储或扩容，而不是把缓存设成无限。
 
 升级须同时更新 Hub 与容器镜像（app 版本 `2026.09.30-1`），新建容器才能获得分页、上传及活性接口；仅更新 Hub 时，旧镜像因活性未知会跳过闲置回收。既有后台任务不会通过本次代码修改迁移到新容器，升级时应让任务自然结束后再更换；本仓测试不执行生产容器回收。
+
+### 电脑策略与协议上限（v2，SandboxHub#111）
+
+产品限制归平台：后端每次 `POST /v2/work-areas/{id}/acquire` 带一份电脑策略，Hub 照做并在响应里回显 `effective_limits`。全部默认 0 = 不限，不认识这些字段的旧后端不发，就是全 0。
+
+- 请求：`limits`（平铺：`memory_mb`、`cpus`、`pids`、`shm_mb`，shm 为 0 取 `host.default_shm_mb`）、`jobs`（`max_lifetime_seconds`、`max_live`、`ledger_retention_seconds`、`log_retention_seconds`）、`quota`（`max_per_role`、`max_per_user`，占名额时原子执行，超限 409 `role_limit` / `user_limit`）。
+- 回显：`effective_limits = {schema_version, limits, jobs, quota, applied, reasons}`。值在建实例时定下：复用时值相同直接用（`applied=now`）；值不同且空闲就重建（`policy_changed`，工作区与 `/tmp` 保留）；正忙就保留旧实例、回显它实际在用的值，`applied=next_instance`。Hub 重启后从 HostConfig 与任务 env 读回实际值。
+- 宿主天花板（`config/system.yaml` 的 `host.*`，0 = 不封顶）：`max_instances`（整台宿主的实例数，满了 409 `host_limit`）、`ceiling_cpus` / `ceiling_memory_mb` / `ceiling_pids` / `ceiling_shm_mb`、`default_shm_mb`（2048，须大于 0）。请求 0 取天花板，天花板 0 取请求，都不为 0 取较小值，截断写进 `reasons`。
+- 工作区软上限与空闲回收归平台；`/usage` 只报用量。
+- `GET /v2/capabilities` 上报 `computer_policy: 1` 与 `protocol`（终端等待 120 秒、超时 300 秒、输出首尾各 25600 字节，procs 读取等待与字节上限，`/jobs` 长轮询上限，view 页长 256..1000000，context 64 个文件 / 单个 1 MiB，workspace 文件 1 MiB，文件列表上限、指纹批量 128、self 排除 16）。声明在 `src/protocol.py`，容器侧的值由 `tests/unit/test_protocol.py` 与 `images/ubuntu/app` 逐项对比。等待类超出会被截断，其余超出即拒绝。旧后端仍可读 `limits` 兼容块（不下发时的实际值，全 0）。
 
 ---
 

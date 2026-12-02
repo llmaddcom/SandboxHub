@@ -26,6 +26,7 @@ from dataclasses import replace
 import httpx
 import pytest
 
+from src.computer_policy import ComputerLimits, JobLimits
 from src.config import REPO_ROOT, settings
 
 pytestmark = pytest.mark.skipif(
@@ -82,7 +83,6 @@ def live(monkeypatch):
         "MINIO_SECRET_KEY": os.environ["MINIO_SECRET_KEY"],
         "MINIO_SECURE": False,
         "WORK_AREA_ENABLED": True,
-        "WORK_AREA_JOB_MAX_LIFETIME": JOB_MAX,
         "WORK_AREA_SELFTEST_INTERVAL": 10**6,
         "ROLE_MOUNT_UNMOUNT_GRACE": 0,
         "DOCKER_IMAGE_CODE_V2": IMAGE_CODE,
@@ -173,6 +173,8 @@ async def test_work_area_isolation_end_to_end(live):
             mounts=[skills, notes],
             inputs=[InputFileSpec("docs/brief.txt", bucket, blob_key, sha, len(doc))],
             context={"README.md": "# 工作区说明\n"},
+            # 电脑策略随 acquire 下发（#111）：后台 job 最长存活 JOB_MAX 秒
+            limits=ComputerLimits(jobs=JobLimits(max_lifetime_seconds=JOB_MAX)),
             **kw,
         )
 

@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from src import protocol
+from src.computer_policy import ComputerLimits, InstanceLimits, JobLimits, Quota, Resources
 from src.config import settings
 from src.manager.fs_sidecar import FsOpError
 from src.manager.inputs_cache import InputsCache
@@ -96,9 +98,11 @@ def _ok_caps() -> Capabilities:
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "WORK_AREA_ENABLED", True)
-    monkeypatch.setattr(settings, "WORK_AREA_MAX_PER_ROLE", 2)
-    monkeypatch.setattr(settings, "WORK_AREA_MAX_PER_USER", 4)
     monkeypatch.setattr(settings, "ORPHAN_GRACE_SECONDS", 60)
+    # 宿主天花板全不封顶，shm 默认 2048（与仓内 system.yaml 一致）
+    for name in ("HOST_MAX_INSTANCES", "HOST_CEILING_CPUS", "HOST_CEILING_MEMORY_MB", "HOST_CEILING_PIDS", "HOST_CEILING_SHM_MB"):
+        monkeypatch.setattr(settings, name, 0)
+    monkeypatch.setattr(settings, "HOST_DEFAULT_SHM_MB", 2048)
     manager = MagicMock()
     manager.ensure_wa_networks = AsyncMock()
     manager.ensure_wa_gateway = AsyncMock(return_value=False)
@@ -288,18 +292,22 @@ async def test_owner_mismatch_is_rejected(env):
 
 
 async def test_limits_return_holders(env):
+    """配额随请求下发（#111）：每数字人 / 每用户超限 409 附占用者。"""
     service, _, _, _ = env
-    await service.acquire(_spec(wa="wa1"))
-    await service.acquire(_spec(wa="wa2"))
+    quota = ComputerLimits(quota=Quota(max_per_role=2, max_per_user=4))
+    await service.acquire(_spec(wa="wa1", limits=quota))
+    await service.acquire(_spec(wa="wa2", limits=quota))
     with pytest.raises(WorkAreaError) as ei:
-        await service.acquire(_spec(wa="wa3"))
+        await service.acquire(_spec(wa="wa3", limits=quota))
     assert ei.value.status == 409 and ei.value.reason == "role_limit"
     assert {h["work_area_id"] for h in ei.value.extra["holders"]} == {"wa1", "wa2"}
-    await service.acquire(_spec(wa="wa4", role="r2"))
-    await service.acquire(_spec(wa="wa5", role="r3"))
+    await service.acquire(_spec(wa="wa4", role="r2", limits=quota))
+    await service.acquire(_spec(wa="wa5", role="r3", limits=quota))
     with pytest.raises(WorkAreaError) as ei:
-        await service.acquire(_spec(wa="wa6", role="r4"))
+        await service.acquire(_spec(wa="wa6", role="r4", limits=quota))
     assert ei.value.reason == "user_limit" and ei.value.extra["limit"] == 4
+    # 不带配额（旧后端）= 不限
+    await service.acquire(_spec(wa="wa7", role="r4"))
 
 
 async def test_selftest_failure_refuses_without_fallback(env):
@@ -416,21 +424,26 @@ async def test_apply_network_all_switches_matching_instances(env):
     assert service.registry.get(mine.sandbox_id) is mine  # 切网失败不销毁实例
 
 
-async def test_usage_reports_soft_cap(env, monkeypatch):
+async def test_usage_reports_bytes_only(env):
+    """软上限归平台（#111）：Hub 只报用量，不再带 soft_cap_bytes / over_soft_cap（旧后端缺键按 0 = 不限）。"""
     service, _, sidecar, _ = env
-    monkeypatch.setattr(settings, "WORK_AREA_SOFT_CAP_BYTES", 10)
     sidecar.fsops.return_value = {"exists": True, "bytes": 12, "files": 1}
     usage = await service.work_areas.usage("wa1", fresh=True)
-    assert usage["soft_cap_bytes"] == 10 and usage["over_soft_cap"] is True
-    monkeypatch.setattr(settings, "WORK_AREA_SOFT_CAP_BYTES", 0)
+    assert usage == {"exists": True, "bytes": 12, "files": 1, "cached": False}
     usage = await service.work_areas.usage("wa1")
-    assert usage["cached"] is True and usage["over_soft_cap"] is False
+    assert usage["cached"] is True and "soft_cap_bytes" not in usage and "over_soft_cap" not in usage
 
 
 # ── 重启收养 / 对账 ─────────────────────────────────────────────────────────
 
 
-def _managed(sid: str, wa: str, *, mounts=(SKILLS,), status="running", token="tok", age=3600) -> ManagedContainer:
+# 不下发电脑策略时实例实际在用的值（shm 取宿主默认 2048）
+UNSENT = InstanceLimits(Resources(shm_mb=2048), JobLimits())
+
+
+def _managed(
+    sid: str, wa: str, *, mounts=(SKILLS,), status="running", token="tok", age=3600, limits=UNSENT
+) -> ManagedContainer:
     layout = [
         {
             "name": m.name, "bucket": m.bucket, "prefix": m.prefix, "mode": m.mode,
@@ -452,6 +465,7 @@ def _managed(sid: str, wa: str, *, mounts=(SKILLS,), status="running", token="to
             MOUNT_LAYOUT_LABEL: json.dumps(layout),
         },
         api_token=token,
+        limits=limits,
     )
 
 
@@ -929,3 +943,162 @@ async def test_v2_tmp_outputs_left_alone_when_tenant_put_something_there(env):
     await service.acquire(_v2spec(mounts=[SELF, DIARY], tmp=TmpPolicy()))
     assert (host_tmp / "outputs").is_symlink()
     assert (target.stat().st_mode & 0o7777) == 0o700
+
+
+# ── 电脑策略：下发 → 生效 → 回显（#111）──────────────────────────────────────
+
+POLICY = ComputerLimits(
+    resources=Resources(memory_mb=512, cpus=1.5, pids=256, shm_mb=64),
+    jobs=JobLimits(max_lifetime_seconds=5, max_live=3, ledger_retention_seconds=60, log_retention_seconds=30),
+    quota=Quota(max_per_role=2, max_per_user=3),
+)
+BUSY = {"known": True, "idle": False, "running_jobs": 1}
+
+
+async def test_policy_reaches_container_and_is_echoed(env):
+    service, manager, sidecar, _ = env
+    instance, _ = await service.acquire(_spec(limits=POLICY))
+    assert manager.run_wa_container.await_args.kwargs["limits"] == InstanceLimits(POLICY.resources, POLICY.jobs)
+    assert instance.effective_limits == {
+        "schema_version": 1,
+        "limits": {"memory_mb": 512, "cpus": 1.5, "pids": 256, "shm_mb": 64},
+        "jobs": {
+            "max_lifetime_seconds": 5, "max_live": 3,
+            "ledger_retention_seconds": 60, "log_retention_seconds": 30,
+        },
+        "quota": {"max_per_role": 2, "max_per_user": 3},
+        "applied": "now",
+        "reasons": [],
+    }
+    # Hub 侧任务台账的保留期跟随同一个值
+    ledger = json.loads((sidecar.root / "job-ledger" / "wa1.json").read_text())
+    assert ledger["retention_seconds"] == 60
+
+
+async def test_unsent_policy_means_unlimited_plus_host_fallback(env, monkeypatch):
+    """旧后端不发电脑策略：资源、任务、配额全 0 = 不限，shm 取宿主默认，实例总数由宿主天花板兜底。"""
+    service, manager, _, _ = env
+    instance, _ = await service.acquire(_spec())
+    assert manager.run_wa_container.await_args.kwargs["limits"] == UNSENT
+    effective = instance.effective_limits
+    assert effective["limits"] == {"memory_mb": 0, "cpus": 0.0, "pids": 0, "shm_mb": 2048}
+    assert set(effective["jobs"].values()) == {0} and set(effective["quota"].values()) == {0}
+    assert effective["applied"] == "now" and effective["reasons"] == []
+    for i in range(2, 6):  # 同一数字人、同一用户：不限
+        await service.acquire(_spec(wa=f"wa{i}"))
+    monkeypatch.setattr(settings, "HOST_MAX_INSTANCES", 5)
+    with pytest.raises(WorkAreaError) as ei:
+        await service.acquire(_spec(wa="wa9", user="u9", role="r9"))
+    assert ei.value.status == 409 and ei.value.reason == "host_limit"
+    assert ei.value.extra["limit"] == 5 and ei.value.extra["holders"] == []  # 别人的实例不外列
+    reused, was_reused = await service.acquire(_spec(wa="wa1"))  # 复用不占新名额
+    assert was_reused and reused is instance
+
+
+async def test_host_ceiling_truncates_and_explains(env, monkeypatch):
+    service, manager, _, _ = env
+    monkeypatch.setattr(settings, "HOST_CEILING_MEMORY_MB", 256)
+    monkeypatch.setattr(settings, "HOST_CEILING_CPUS", 1.0)
+    monkeypatch.setattr(settings, "HOST_CEILING_PIDS", 1000)
+    monkeypatch.setattr(settings, "HOST_CEILING_SHM_MB", 32)
+    instance, _ = await service.acquire(_spec(limits=POLICY))
+    effective = instance.effective_limits
+    assert effective["limits"] == {"memory_mb": 256, "cpus": 1.0, "pids": 256, "shm_mb": 32}
+    assert effective["reasons"] == [
+        "memory_mb 请求 512，宿主上限 256",
+        "cpus 请求 1.5，宿主上限 1",
+        "shm_mb 请求 64，宿主上限 32",
+    ]
+    # 不下发 = 0：直接取天花板，不算截断
+    other, _ = await service.acquire(_spec(wa="wa2"))
+    assert other.effective_limits["limits"] == {"memory_mb": 256, "cpus": 1.0, "pids": 1000, "shm_mb": 32}
+    assert other.effective_limits["reasons"] == []
+
+
+async def test_same_policy_reuses_instance(env):
+    service, manager, _, _ = env
+    first, _ = await service.acquire(_spec(limits=POLICY))
+    second, reused = await service.acquire(_spec(limits=POLICY))
+    assert reused and second is first and manager.run_wa_container.await_count == 1
+    assert second.effective_limits["applied"] == "now"
+
+
+async def test_policy_change_rebuilds_idle_instance(env):
+    service, manager, sidecar, _ = env
+    first, _ = await service.acquire(_spec(limits=POLICY))
+    changed = ComputerLimits(resources=Resources(memory_mb=1024), jobs=POLICY.jobs, quota=POLICY.quota)
+    second, reused = await service.acquire(_spec(limits=changed))
+    assert not reused and second.sandbox_id != first.sandbox_id
+    manager.remove_container.assert_any_await(first.container_info.container_id)
+    assert manager.run_wa_container.await_args.kwargs["limits"].resources.memory_mb == 1024
+    assert second.effective_limits["applied"] == "now"
+    assert (sidecar.root / "work-areas" / "wa1" / "work").is_dir()  # 工作区保留
+
+
+async def test_policy_change_on_busy_instance_applies_next_time(env):
+    """实例正忙：保留旧实例、回显它实际在用的旧值，applied=next_instance；空闲后再申请即按新值重建。"""
+    service, manager, _, _ = env
+    first, _ = await service.acquire(_spec(limits=POLICY))
+    service.activity.return_value = BUSY
+    second, reused = await service.acquire(_spec(session_id="s2", turn_id="t2"))
+    assert reused and second is first and manager.run_wa_container.await_count == 1
+    manager.remove_container.assert_not_awaited()
+    assert second.turn_id == "t2"  # 其余照常复用
+    effective = second.effective_limits
+    assert effective["applied"] == "next_instance"
+    assert effective["limits"] == {"memory_mb": 512, "cpus": 1.5, "pids": 256, "shm_mb": 64}
+    assert effective["jobs"]["max_live"] == 3
+    assert effective["quota"] == {"max_per_role": 0, "max_per_user": 0}
+    assert any("下一台实例" in r for r in effective["reasons"])
+    service.activity.return_value = {"known": True, "idle": True}
+    third, reused = await service.acquire(_spec())
+    assert not reused and third.limits == UNSENT and third.effective_limits["applied"] == "now"
+
+
+async def test_adopted_instance_reports_actual_limits(env):
+    """Hub 重启收养：实际值从容器读回；与新请求不同、实例忙 → 回显读回的旧值。"""
+    service, manager, sidecar, _ = env
+    sidecar.mounted[SKILLS.key] = True
+    legacy = InstanceLimits(
+        Resources(shm_mb=2048),
+        JobLimits(max_lifetime_seconds=21600, max_live=64, ledger_retention_seconds=86400),
+    )
+    manager.list_managed.return_value = [_managed("sb_a", "wa1", limits=legacy)]
+    (sidecar.root / "instances" / "sb_a").mkdir(parents=True)  # 实例目录随实例留在宿主上
+    await service.startup()
+    assert service.registry.get("sb_a").limits == legacy
+    service.activity.return_value = BUSY
+    instance, reused = await service.acquire(_spec(mounts=[SKILLS]))
+    assert reused and instance.sandbox_id == "sb_a"
+    assert instance.effective_limits["applied"] == "next_instance"
+    assert instance.effective_limits["jobs"]["max_live"] == 64
+    service.activity.return_value = {"known": True, "idle": True}
+    rebuilt, reused = await service.acquire(_spec(mounts=[SKILLS]))
+    assert not reused and rebuilt.limits == UNSENT
+
+
+async def test_adopted_instance_with_unknown_limits(env):
+    """读不出实际值（旧版 Hub 建的实例）：按「不同」处理，忙时回显 limits / jobs 为 null。"""
+    service, manager, sidecar, _ = env
+    sidecar.mounted[SKILLS.key] = True
+    manager.list_managed.return_value = [_managed("sb_a", "wa1", limits=None)]
+    (sidecar.root / "instances" / "sb_a").mkdir(parents=True)
+    await service.startup()
+    service.activity.return_value = BUSY
+    instance, reused = await service.acquire(_spec(mounts=[SKILLS]))
+    assert reused and instance.sandbox_id == "sb_a"
+    effective = instance.effective_limits
+    assert effective["limits"] is None and effective["jobs"] is None
+    assert effective["applied"] == "next_instance"
+
+
+def test_capabilities_report_computer_policy_and_protocol(env, monkeypatch):
+    service, _, _, _ = env
+    monkeypatch.setattr(settings, "WORK_AREA_JOBS_WAIT_MAX", 45)
+    monkeypatch.setattr(settings, "WORK_AREA_LIST_MAX_FILES", 1234)
+    caps = service.capabilities()
+    assert caps["computer_policy"] == 1
+    assert caps["protocol"] == protocol.report(jobs_wait_max=45, list_max_files=1234)
+    # 兼容块不再上报平台的事（旧后端缺键时用它自己的默认值）
+    assert "idle_release_seconds" not in caps["limits"] and "soft_cap_bytes" not in caps["limits"]
+    assert caps["limits"]["max_per_role"] == 0 and caps["limits"]["max_per_user"] == 0

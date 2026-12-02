@@ -45,8 +45,8 @@ reconcile:
   orphan_grace_seconds: 300
 
 proxy:
-  # 读超时（秒）：须大于终端单次请求最长时长（旧契约 timeout 上限 300s；job 契约 wait 上限 120s）
-  # + 回传余量，否则长命令被代理层掐断成 502。命令本身的时长不受此限（job 分段长轮询）
+  # 读超时（秒）：须大于容器单次请求最长时长 + 10 秒回传余量（上限见 src/protocol.py），否则长命令被
+  # 代理层掐断成 502；不满足时 Hub 拒绝启动。命令本身的时长不受此限（job 分段长轮询）
   read_timeout: 330.0
   # 连接超时（秒）
   connect_timeout: 10.0
@@ -86,34 +86,37 @@ work_area:
   image_ubuntu: "sandbox-ubuntu:2026.11.17-1"
   # cr-fs 特权 sidecar（host 网络）：rclone 角色目录挂载、netguard iptables、工作区文件操作
   image_fs: "sandbox-fs:2026.11.10-1"
-  # 同时存活的实例上限：超限 acquire 返回 409 并列出占用者；0 = 不限（默认，由超管按需设置）
-  max_per_role: 0
-  max_per_user: 0
-  # 实例内单个后台 job 最长存活（秒），到期由容器内监督器终止；0 = 不限
-  job_max_lifetime: 21600
-  # 实例内同时在跑的终端任务上限：满了新任务被拒绝（job_limit_reached），已有任务继续跑；0 = 不限
-  max_live_jobs: 64
-  # GET /v2/work-areas/{id}/jobs 长轮询单次最多等多久（秒）；0 = 不限（调用方自己的 HTTP 超时兜底）
+  # 实例资源、后台任务上限、实例并发配额、工作区软上限、空闲回收都是平台策略：由后端随 acquire 下发
+  # （见下方 host 段与 README「Computer policy」），不在这里。
+  # GET /v2/work-areas/{id}/jobs 长轮询单次最多等多久（秒），超出按此截断，经 capabilities.protocol 上报；
+  # 0 = 不限（调用方自己的 HTTP 超时兜底）
   jobs_wait_max: 60
-  # 已结束任务在任务清单里保留多久（秒）；0 = 不清理
-  job_ledger_retention: 86400
-  # 已结束任务的日志文件（/tmp/cr-jobs/<job_id>.log）在实例里保留多久（秒）；0 = 不清理
-  job_log_retention: 0
-  # Hub 兜底：实例无任何 API 往来超过此时长即删除（只删实例，不删工作区）。平台侧空闲 15 分钟
-  # 就会主动释放，这里只兜平台失联。0 = 关闭
+  # Hub 兜底：实例无任何 API 往来超过此时长即删除（只删实例，不删工作区）。平台侧空闲回收是
+  # 平台的事，这里只兜平台失联。0 = 关闭
   idle_backstop_ttl: 86400
-  # 平台侧空闲回收（秒）：回合结束且没有存活的后台 job，空闲这么久后平台先归档交付再释放实例。
-  # Hub 不执行，只经 capabilities 下发，使工作区的资源参数集中在这一处调整
-  idle_release_seconds: 900
-  # 工作区软上限（字节）：平台在写类工具执行前查用量，超过即拒绝写入（终端仍可用来清理）；0 = 不限
-  soft_cap_bytes: 10737418240
   # 隔离自检周期（秒）：探针容器验证实例互访、连宿主端口、连 MinIO 均不可达
   selftest_interval: 600
   # inputs blob 缓存总量上限（字节），超出按最近最少使用淘汰未被任何实例引用的 blob；0 = 不限
   inputs_cache_max_bytes: 21474836480
   # 角色目录挂载引用归零后延迟卸载（秒），避免同一数字人连续回合反复挂卸
   unmount_grace_seconds: 60
-  # 工作区文件列表单次最多返回条目，超出标记 truncated
+  # 工作区文件列表单次最多返回条目，超出标记 truncated；经 capabilities.protocol 上报
   list_max_files: 5000
   # 工作区用量统计缓存（秒）：平台在写类工具前查询容量，缓存避免每次全量遍历
   usage_cache_seconds: 15
+
+host:
+  # 宿主天花板：平台随 acquire 下发的电脑策略（资源、配额）超过这里就截断，并在 effective_limits.reasons
+  # 写明。规则：请求 0 取天花板，天花板 0 取请求，都不为 0 取较小值。全 0 = 不封顶，完全按平台下发。
+  # 整台宿主同时存活的 v2 实例数，满了 acquire 返回 409 host_limit
+  max_instances: 0
+  # 单实例 CPU 核数（可为小数）
+  ceiling_cpus: 0
+  # 单实例内存（MB）
+  ceiling_memory_mb: 0
+  # 单实例进程数
+  ceiling_pids: 0
+  # 单实例 /dev/shm（MB）
+  ceiling_shm_mb: 0
+  # 平台没给 shm_mb（或给 0）时 /dev/shm 的大小（MB）。Docker 没有「不限」，须大于 0
+  default_shm_mb: 2048

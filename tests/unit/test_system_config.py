@@ -14,6 +14,7 @@ import yaml
 from loguru import logger
 
 from src.config import (
+    MOVED_TO_PLATFORM_FIELDS,
     REPO_ROOT,
     RETIRED_ENV_KEYS,
     SYSTEM_FIELDS,
@@ -130,14 +131,55 @@ def test_dotenv_retired_keys_ignored(tmp_path, monkeypatch):
     assert any("已退役" in r and "WARM_POOL_UBUNTU" in r for r in records)
 
 
-def test_instance_limits_default_unlimited(tmp_path, monkeypatch):
-    """实例并发上限默认不限（#100）：代码默认与仓内 system.yaml 都是 0，超管按需设置。"""
+def test_host_ceilings_default_uncapped(tmp_path, monkeypatch):
+    """宿主天花板默认不封顶（#111）：代码默认与仓内 system.yaml 都是 0，shm 默认 2048 MB。"""
     for k in RETIRED_ENV_KEYS:
         monkeypatch.delenv(k, raising=False)
     fallback = load_settings(system_yaml=tmp_path / "missing.yaml", env_file=None)
     checked_in = load_settings(env_file=None)
     for s in (fallback, checked_in):
-        assert s.WORK_AREA_MAX_PER_ROLE == 0 and s.WORK_AREA_MAX_PER_USER == 0
+        assert (
+            s.HOST_MAX_INSTANCES, s.HOST_CEILING_CPUS, s.HOST_CEILING_MEMORY_MB,
+            s.HOST_CEILING_PIDS, s.HOST_CEILING_SHM_MB,
+        ) == (0, 0, 0, 0, 0)
+        assert s.HOST_DEFAULT_SHM_MB == 2048
+
+
+def test_product_limits_moved_to_platform():
+    """产品限制归平台（#111，并入 #50）：随 acquire 下发，Hub 不再有这些系统键。"""
+    keys = {k.key for k in SYSTEM_KNOBS}
+    for moved in (
+        "max_per_role", "max_per_user", "job_max_lifetime", "max_live_jobs",
+        "job_ledger_retention", "job_log_retention", "idle_release_seconds", "soft_cap_bytes",
+    ):
+        assert f"work_area.{moved}" not in keys
+    assert not MOVED_TO_PLATFORM_FIELDS & set(Settings.model_fields)
+
+
+def test_stale_moved_env_does_not_break_startup(tmp_path, monkeypatch):
+    """.env 里残留挪走的旧键：照旧告警忽略，不能因为字段没了就让 Hub 起不来。"""
+    for k in RETIRED_ENV_KEYS:
+        monkeypatch.delenv(k, raising=False)
+    env = tmp_path / ".env"
+    env.write_text("WORK_AREA_MAX_PER_ROLE=2\nWORK_AREA_SOFT_CAP_BYTES=10\nSANDBOX_NETWORK=custom\n", encoding="utf-8")
+    with _warnings() as records:
+        s = load_settings(system_yaml=tmp_path / "missing.yaml", env_file=env)
+    assert s.SANDBOX_NETWORK == "custom"
+    assert any("已退役" in r and "WORK_AREA_MAX_PER_ROLE" in r for r in records)
+
+
+def test_host_ceiling_bad_values_fall_back(tmp_path):
+    """天花板不能为负、默认 shm 必须大于 0：坏值仅该项回退代码默认并告警。"""
+    path = tmp_path / "system.yaml"
+    path.write_text(
+        "host:\n  ceiling_memory_mb: -1\n  ceiling_cpus: 1.5\n  default_shm_mb: 0\n",
+        encoding="utf-8",
+    )
+    with _warnings() as records:
+        s = load_settings(system_yaml=path, env_file=None)
+    assert s.HOST_CEILING_MEMORY_MB == 0 and s.HOST_CEILING_CPUS == 1.5 and s.HOST_DEFAULT_SHM_MB == 2048
+    joined = "\n".join(records)
+    assert "host.ceiling_memory_mb" in joined and "host.default_shm_mb" in joined
 
 
 def test_explicit_overrides_win():

@@ -161,3 +161,82 @@ async def test_clean_and_reset_fails_when_procs_cannot_be_listed(mock_docker, mo
     _reset_calls(monkeypatch, 500, [])
     with pytest.raises(RuntimeError, match="clean_and_reset"):
         await ContainerManager().clean_and_reset("172.17.0.5")   # 调用方据此销毁容器，不回池
+
+
+# ── 电脑策略（#111）：建 v2 实例时设资源与任务 env；对账时读回 ─────────────────
+
+
+def _wa_run(manager, limits, extra_env=None):
+    return manager._run_wa_container_sync(
+        sandbox_id="sb_1", work_area_id="wa1", user_id="u1", role_id="r1", session_id="",
+        sandbox_type="code", api_token="tok", binds=[], mount_layout=[], extra_env=extra_env,
+        network="net-wa", limits=limits,
+    )
+
+
+def test_wa_container_gets_policy_resources_and_job_env(mock_docker):
+    from src.computer_policy import InstanceLimits, JobLimits, Resources
+
+    container = make_mock_container()
+    container.attrs = {"NetworkSettings": {"Networks": {"net-wa": {"IPAddress": "172.30.0.5"}}}}
+    mock_docker.containers.run.return_value = container
+    manager = ContainerManager()
+    limits = InstanceLimits(
+        Resources(memory_mb=512, cpus=1.5, pids=256, shm_mb=64),
+        JobLimits(max_lifetime_seconds=5, max_live=3, ledger_retention_seconds=60, log_retention_seconds=30),
+    )
+    # 调用方 env 改不了任务上限
+    _wa_run(manager, limits, extra_env={"SANDBOX_JOB_MAX_LIVE": "999"})
+    kwargs = mock_docker.containers.run.call_args.kwargs
+    assert (kwargs["mem_limit"], kwargs["nano_cpus"], kwargs["pids_limit"], kwargs["shm_size"]) == (
+        "512m", 1_500_000_000, 256, "64m",
+    )
+    env = kwargs["environment"]
+    assert (
+        env["SANDBOX_JOB_MAX_LIFETIME"], env["SANDBOX_JOB_MAX_LIVE"],
+        env["SANDBOX_JOB_LEDGER_RETENTION"], env["SANDBOX_JOB_LOG_RETENTION"],
+    ) == ("5", "3", "60", "30")
+
+
+def test_wa_container_unlimited_sets_only_shm(mock_docker):
+    from src.computer_policy import InstanceLimits, JobLimits, Resources
+
+    container = make_mock_container()
+    container.attrs = {"NetworkSettings": {"Networks": {"net-wa": {"IPAddress": "172.30.0.5"}}}}
+    mock_docker.containers.run.return_value = container
+    _wa_run(ContainerManager(), InstanceLimits(Resources(shm_mb=2048), JobLimits()))
+    kwargs = mock_docker.containers.run.call_args.kwargs
+    assert kwargs["shm_size"] == "2048m"
+    assert not {"mem_limit", "nano_cpus", "pids_limit"} & set(kwargs)
+    assert kwargs["environment"]["SANDBOX_JOB_MAX_LIVE"] == "0"  # 0 = 不限，容器 app 照此执行
+
+
+def test_list_managed_reads_back_v2_limits(mock_docker):
+    from src.computer_policy import InstanceLimits, JobLimits, Resources
+    from src.models import V2_LABEL
+
+    def managed(name, labels, env, host_config):
+        c = make_mock_container()
+        c.name = name
+        c.labels = {settings.CONTAINER_LABEL: "true", **labels}
+        c.attrs = {
+            "NetworkSettings": {"Networks": {"net": {"IPAddress": "172.30.0.5"}}},
+            "Config": {"Env": env},
+            "HostConfig": host_config,
+            "Created": "",
+        }
+        return c
+
+    jobs = JobLimits(max_lifetime_seconds=5, max_live=3)
+    env = ["SANDBOX_API_TOKEN=tok=with=equals", *(f"{k}={v}" for k, v in jobs.env().items())]
+    mock_docker.containers.list.return_value = [
+        managed("v2", {V2_LABEL: "true"}, env, {"Memory": 512 * 1024 * 1024, "NanoCpus": 1_500_000_000,
+                                                 "PidsLimit": 256, "ShmSize": 64 * 1024 * 1024}),
+        managed("v2-old", {V2_LABEL: "true"}, ["SANDBOX_API_TOKEN=t2"], {"ShmSize": 2 << 30}),
+        managed("v1", {}, env, {}),
+    ]
+    by_name = {c.container_name: c for c in ContainerManager()._list_managed_sync()}
+    assert by_name["v2"].api_token == "tok=with=equals"
+    assert by_name["v2"].limits == InstanceLimits(Resources(memory_mb=512, cpus=1.5, pids=256, shm_mb=64), jobs)
+    assert by_name["v2-old"].api_token == "t2" and by_name["v2-old"].limits is None  # 任务 env 读不出 = 未知
+    assert by_name["v1"].limits is None and by_name["v1"].api_token == ""

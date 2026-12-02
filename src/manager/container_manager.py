@@ -21,6 +21,7 @@ import docker.errors
 import httpx
 from loguru import logger
 
+from src.computer_policy import InstanceLimits, JobLimits
 from src.config import settings
 from src.manager import layouts
 from src.models import (
@@ -322,11 +323,14 @@ class ContainerManager:
                     except RuntimeError:
                         ip = ""
                 token = ""
+                limits = None
                 if c.labels.get(V2_LABEL) == "true":
-                    env = c.attrs.get("Config", {}).get("Env") or []
-                    token = next(
-                        (e.split("=", 1)[1] for e in env if e.startswith("SANDBOX_API_TOKEN=")), ""
+                    env = dict(
+                        e.split("=", 1) for e in c.attrs.get("Config", {}).get("Env") or [] if "=" in e
                     )
+                    token = env.get("SANDBOX_API_TOKEN", "")
+                    # 实例实际在用的上限：重启收养后与新请求比对，决定复用还是重建
+                    limits = InstanceLimits.from_container(c.attrs.get("HostConfig") or {}, env)
                 result.append(
                     ManagedContainer(
                         container_id=c.id,
@@ -340,6 +344,7 @@ class ContainerManager:
                         network=self._container_network(c),
                         labels=dict(c.labels),
                         api_token=token,
+                        limits=limits,
                     )
                 )
             except Exception as e:
@@ -800,18 +805,17 @@ class ContainerManager:
         sandbox_type: SandboxType,
         api_token: str,
         extra_env: Optional[dict[str, str]],
-        layout_version: int = 1,
-        hidden_roots: tuple[str, ...] = (),
+        layout_version: int,
+        hidden_roots: tuple[str, ...],
+        jobs: JobLimits,
     ) -> dict[str, str]:
         env = self._build_container_env(sandbox_type, extra_env)
         env.update(
             {
                 "SANDBOX_API_TOKEN": api_token,
                 **layouts.get(layout_version).env(),
-                "SANDBOX_JOB_MAX_LIFETIME": str(max(0, settings.WORK_AREA_JOB_MAX_LIFETIME)),
-                "SANDBOX_JOB_MAX_LIVE": str(max(0, settings.WORK_AREA_MAX_LIVE_JOBS)),
-                "SANDBOX_JOB_LEDGER_RETENTION": str(max(0, settings.WORK_AREA_JOB_LEDGER_RETENTION)),
-                "SANDBOX_JOB_LOG_RETENTION": str(max(0, settings.WORK_AREA_JOB_LOG_RETENTION)),
+                # 任务上限来自平台下发的电脑策略（0 = 不限）；排在调用方 env 之后，租户改不了
+                **jobs.env(),
             }
         )
         if hidden_roots and layout_version >= 2:
@@ -835,7 +839,7 @@ class ContainerManager:
         mount_layout: list[dict],
         extra_env: Optional[dict[str, str]],
         network: str,
-        limits: dict,
+        limits: InstanceLimits,
         layout_version: int = 1,
         hidden_roots: tuple[str, ...] = (),
         tmp_bound: bool = False,
@@ -876,10 +880,9 @@ class ContainerManager:
             detach=True,
             name=name,
             network=network,
-            shm_size="2g",
             extra_hosts={"host.docker.internal": "host-gateway"},
             environment=self._build_wa_env(
-                sandbox_type, api_token, extra_env, layout_version, hidden_roots
+                sandbox_type, api_token, extra_env, layout_version, hidden_roots, limits.jobs
             ),
             labels=labels,
             mounts=mounts,
@@ -887,12 +890,8 @@ class ContainerManager:
             security_opt=security_opt,
             # 不改容器工作目录：镜像入口依赖 WORKDIR（/app、/root）启动 app；终端初始 cwd 由 SANDBOX_CWD 决定
         )
-        if limits.get("memory_mb"):
-            run_kwargs["mem_limit"] = f"{int(limits['memory_mb'])}m"
-        if limits.get("cpus"):
-            run_kwargs["nano_cpus"] = int(float(limits["cpus"]) * 1e9)
-        if limits.get("pids"):
-            run_kwargs["pids_limit"] = int(limits["pids"])
+        # 资源上限（含 shm）来自平台下发的电脑策略，已按宿主天花板截断
+        run_kwargs.update(limits.docker_kwargs())
         dns = settings.dns_servers()
         if dns:
             run_kwargs["dns"] = dns

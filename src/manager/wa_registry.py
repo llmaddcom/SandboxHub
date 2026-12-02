@@ -47,12 +47,16 @@ class WorkAreaRegistry:
         }
 
     async def reserve(
-        self, instance: WorkAreaInstance, *, max_per_role: int, max_per_user: int
+        self, instance: WorkAreaInstance, *, max_per_role: int, max_per_user: int, max_instances: int
     ) -> None:
-        """登记 starting 记录占名额；超限抛 LimitExceeded（附占用者）。工作区已有实例抛 ValueError。"""
+        """登记 starting 记录占名额；超限抛 LimitExceeded（每数字人、每用户附占用者；整台宿主不附）。
+        各上限 0 = 不限。工作区已有实例抛 ValueError。"""
         async with self._lock:
             if instance.work_area_id in self._by_work_area:
                 raise ValueError(f"工作区 {instance.work_area_id} 已有实例")
+            if max_instances > 0 and len(self._by_id) >= max_instances:
+                # 宿主满了：占用者属于别的用户，不外列
+                raise LimitExceeded("host", max_instances, [])
             same_user = [r for r in self._by_id.values() if r.user_id == instance.user_id]
             same_role = [r for r in same_user if r.role_id == instance.role_id]
             if max_per_role > 0 and len(same_role) >= max_per_role:

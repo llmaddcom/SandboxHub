@@ -92,9 +92,9 @@ def test_open_job_missing_from_report_is_closed_at_observation(tmp_path):
     assert complete
 
 
-def test_unattributed_live_job_makes_ledger_unknown_until_retention(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "WORK_AREA_JOB_LEDGER_RETENTION", 100)
+def test_unattributed_live_job_makes_ledger_unknown_until_retention(tmp_path):
     ledger = JobLedger(tmp_path)
+    ledger.set_retention("wa1", 100, now=0.0)
     ledger.merge("wa1", "sb_a", _report((J1, None, None, 10.0, 20.0), live=(J2,)), now=30.0, token=0)
     jobs, complete = ledger.snapshot("wa1", {"sb_a"}, now=40.0)
     assert jobs == [] and not complete  # 无来源任务不输出，但清单不完整
@@ -105,9 +105,9 @@ def test_unattributed_live_job_makes_ledger_unknown_until_retention(tmp_path, mo
     assert complete
 
 
-def test_unobserved_starts_become_gap_when_instance_dies(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "WORK_AREA_JOB_LEDGER_RETENTION", 100)
+def test_unobserved_starts_become_gap_when_instance_dies(tmp_path):
     ledger = JobLedger(tmp_path)
+    ledger.set_retention("wa1", 100, now=0.0)
     ledger.start_begin("wa1", "sb_a", now=10.0)
     ledger.start_end("sb_a")
     ledger.settle_sandbox("wa1", "sb_a", now=20.0)  # 销毁前没能观测
@@ -143,9 +143,9 @@ def test_snapshot_settles_jobs_of_vanished_instances(tmp_path):
     assert jobs[0]["ended_at"] == iso_utc(200.0) and complete
 
 
-def test_retention_cleans_ended_jobs(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "WORK_AREA_JOB_LEDGER_RETENTION", 100)
+def test_retention_cleans_ended_jobs(tmp_path):
     ledger = JobLedger(tmp_path)
+    ledger.set_retention("wa1", 100, now=0.0)
     ledger.merge(
         "wa1", "sb_a",
         _report((J1, "s1", "t1", 10.0, 20.0), (J2, "s1", "t2", 10.0, 90.0), (J3, "s2", "t3", 10.0, None)),
@@ -514,12 +514,25 @@ def test_jobs_lost_with_their_instance_are_marked_instance_gone(tmp_path):
     assert ledger.seq("wa1", 201.0) == 2
 
 
-def test_ledger_retention_zero_never_prunes(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "WORK_AREA_JOB_LEDGER_RETENTION", 0)
+def test_ledger_retention_zero_never_prunes(tmp_path):
+    """保留期 0 或从没记过（旧后端不下发电脑策略）= 不清理。"""
     ledger = JobLedger(tmp_path)
     ledger.merge("wa1", "sb_a", _report((J1, "s1", "t1", 1.0, 2.0)), now=3.0, token=0)
     jobs, _ = ledger.snapshot("wa1", {"sb_a"}, now=10**9)
     assert [j["job_id"] for j in jobs] == [J1]
+    ledger.set_retention("wa1", 0, now=10**9)
+    jobs, _ = ledger.snapshot("wa1", {"sb_a"}, now=10**9 + 1)
+    assert [j["job_id"] for j in jobs] == [J1]
+
+
+def test_ledger_retention_follows_acquire_and_survives_restart(tmp_path):
+    """保留期随 acquire 下发的 jobs.ledger_retention_seconds 更新，记在台账文件里，Hub 重启后仍在。"""
+    ledger = JobLedger(tmp_path)
+    ledger.merge("wa1", "sb_a", _report((J1, "s1", "t1", 1.0, 2.0)), now=3.0, token=0)
+    ledger.set_retention("wa1", 50, now=4.0)
+    assert json.loads((tmp_path / "wa1.json").read_text())["retention_seconds"] == 50
+    jobs, _ = JobLedger(tmp_path).snapshot("wa1", {"sb_a"}, now=100.0)
+    assert jobs == []
 
 
 async def test_job_report_long_poll_returns_when_a_job_ends(svc, monkeypatch):
@@ -558,9 +571,11 @@ async def test_job_report_wait_is_capped_by_setting(svc, monkeypatch):
 
 
 async def test_capabilities_report_terminal_jobs_and_limits(svc, monkeypatch):
+    """兼容块 limits：报「不下发电脑策略时」实际执行的值——任务上限全 0 = 不限（#111）。"""
     service, _ = svc
-    monkeypatch.setattr(settings, "WORK_AREA_MAX_LIVE_JOBS", 7)
+    monkeypatch.setattr(settings, "WORK_AREA_JOBS_WAIT_MAX", 7)
     caps = service.capabilities()
     assert caps["terminal_jobs"] == 2
-    assert caps["limits"]["max_live_jobs"] == 7
-    assert {"jobs_wait_max", "job_ledger_retention", "job_log_retention", "job_max_lifetime"} <= set(caps["limits"])
+    assert caps["limits"]["jobs_wait_max"] == 7
+    for key in ("job_ledger_retention", "job_log_retention", "job_max_lifetime", "max_live_jobs"):
+        assert caps["limits"][key] == 0

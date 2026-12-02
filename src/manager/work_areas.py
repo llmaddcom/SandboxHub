@@ -34,8 +34,9 @@ from loguru import logger
 
 from src.config import settings
 from src.manager.fs_sidecar import FsSidecar, ReadResult
-from src.manager.layouts import RETIRED_WORKSPACE_FILES, WORKSPACE_FILE_MAX_BYTES, WORKSPACE_FILES
+from src.manager.layouts import RETIRED_WORKSPACE_FILES, WORKSPACE_FILES
 from src.manager.paths import require_id, split_relative
+from src.protocol import CONTEXT_MAX_FILE_BYTES, CONTEXT_MAX_FILES, WORKSPACE_FILE_MAX_BYTES
 
 WORK_AREA_ROOTS = ("work", "deliverables")
 # 实例 /tmp 的宿主目录：可列举、可读取，不接受导入。
@@ -44,8 +45,6 @@ TMP_ROOT = "tmp"
 TMP_OUTPUTS = "outputs"
 READ_ROOTS = (*WORK_AREA_ROOTS, TMP_ROOT)
 TMP_POLICY_FILE = "tmp-policy.json"
-CONTEXT_MAX_FILE_BYTES = 1024 * 1024
-CONTEXT_MAX_FILES = 64
 
 
 @dataclass(frozen=True)
@@ -64,12 +63,6 @@ class TmpPolicy:
             "clear_on_release": self.clear_on_release,
             "outputs_keep_seconds": self.outputs_keep_seconds,
         }
-
-
-def _with_soft_cap(data: dict, *, cached: bool) -> dict:
-    cap = settings.WORK_AREA_SOFT_CAP_BYTES
-    used = int(data.get("bytes") or 0)
-    return dict(data, cached=cached, soft_cap_bytes=cap, over_soft_cap=cap > 0 and used >= cap)
 
 
 class WorkAreas:
@@ -188,19 +181,20 @@ class WorkAreas:
         return self.host_dir(work_area_id).is_dir()
 
     async def usage(self, work_area_id: str, *, fresh: bool = False) -> dict:
+        """工作区用量。软上限归平台（后端写类工具前自己比），Hub 只报用量。"""
         require_id(work_area_id, "工作区 ID")
         ttl = settings.WORK_AREA_USAGE_CACHE_SECONDS
         cached = self._usage_cache.get(work_area_id)
         now = time.monotonic()
         if cached and not fresh and now - cached[0] < ttl:
-            return _with_soft_cap(cached[1], cached=True)
+            return dict(cached[1], cached=True)
         data = await self._fs.fsops("usage", work_area_id)
         self._usage_cache[work_area_id] = (now, data)
         if len(self._usage_cache) > 4096:
             cutoff = now - ttl
             for key in [k for k, (at, _) in self._usage_cache.items() if at < cutoff]:
                 self._usage_cache.pop(key, None)
-        return _with_soft_cap(data, cached=False)
+        return dict(data, cached=False)
 
     async def list_files(self, work_area_id: str, root: str, max_files: Optional[int] = None) -> dict:
         require_id(work_area_id, "工作区 ID")
