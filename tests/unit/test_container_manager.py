@@ -240,3 +240,20 @@ def test_list_managed_reads_back_v2_limits(mock_docker):
     assert by_name["v2"].limits == InstanceLimits(Resources(memory_mb=512, cpus=1.5, pids=256, shm_mb=64), jobs)
     assert by_name["v2-old"].api_token == "t2" and by_name["v2-old"].limits is None  # 任务 env 读不出 = 未知
     assert by_name["v1"].limits is None and by_name["v1"].api_token == ""
+
+
+async def test_host_capacity_reads_docker_and_pid_max_and_caches(mock_docker, tmp_path, monkeypatch):
+    from src.computer_policy import HostCapacity
+    from src.manager import container_manager as cm
+
+    pid_max = tmp_path / "pid_max"
+    pid_max.write_text("4194304\n")
+    monkeypatch.setattr(cm, "PID_MAX_PATH", pid_max)
+    mock_docker.info.side_effect = [RuntimeError("daemon down"), {"NCPU": 32, "MemTotal": 64 * 1024**3}]
+    manager = ContainerManager()
+    # 读不出：全 0（不截断），也不缓存
+    assert await manager.host_capacity() == HostCapacity(cpus=0.0, memory_mb=0, pids=0)
+    expected = HostCapacity(cpus=32.0, memory_mb=65536, pids=4194304)
+    assert await manager.host_capacity() == expected
+    assert await manager.host_capacity() == expected  # 缓存，不再问 Docker
+    assert mock_docker.info.call_count == 2

@@ -21,7 +21,7 @@ import docker.errors
 import httpx
 from loguru import logger
 
-from src.computer_policy import InstanceLimits, JobLimits
+from src.computer_policy import MIB, HostCapacity, InstanceLimits, JobLimits
 from src.config import settings
 from src.manager import layouts
 from src.models import (
@@ -46,6 +46,8 @@ _MOUNTED_LABEL = "sandboxhub.mounted"
 # env 注入容器标签：注入过调用方环境变量（可能含租户凭据）的容器，同挂载容器一样
 # 专属化——不入 warm pool、启动恢复不收养、release 即销毁（env 无法从运行中容器清除）。
 _ENV_LABEL = "sandboxhub.env-injected"
+# 内核进程号上限：电脑策略的 pids 超过它没有意义，按它截断
+PID_MAX_PATH = Path("/proc/sys/kernel/pid_max")
 # 网关容器标签：cr-host 不带 CONTAINER_LABEL（不是沙盒、不参与对账），单独标识。
 _GATEWAY_LABEL = "sandboxhub.gateway"
 # 容器内网络策略标记文件：环境变量不能热改，切网后写文件供镜像脚本 / MANIFEST 感知。
@@ -108,6 +110,7 @@ class ContainerManager:
     def __init__(self) -> None:
         self._docker = docker.from_env()
         self._inputs_cleanup_after = 0.0
+        self._capacity: Optional[HostCapacity] = None
 
     async def prune_input_views(self) -> None:
         if time.monotonic() < self._inputs_cleanup_after:
@@ -789,6 +792,35 @@ class ContainerManager:
 
     async def wa_bridges(self) -> list[BridgeInfo]:
         return await asyncio.to_thread(self._wa_bridges_sync)
+
+    def _host_capacity_sync(self) -> HostCapacity:
+        info = self._docker.info()
+        cpus, memory = info.get("NCPU"), info.get("MemTotal")
+        try:
+            pid_max = int(PID_MAX_PATH.read_text().strip())
+        except (OSError, ValueError):
+            pid_max = 0
+        return HostCapacity(
+            cpus=float(cpus) if type(cpus) is int and cpus > 0 else 0.0,
+            memory_mb=memory // MIB if type(memory) is int and memory > 0 else 0,
+            pids=max(pid_max, 0),
+        )
+
+    async def host_capacity(self) -> HostCapacity:
+        """宿主实际能力（Docker 报的核数与内存、内核 pid_max）：电脑策略超过它就截断，不让建容器失败。
+
+        读到一次就缓存（宿主能力不变）；读不出返回全 0（不截断）并下次再试。Docker 与 Hub 同机
+        （实例的 bind 源都在本机），所以 pid_max 读本机。
+        """
+        if self._capacity is not None:
+            return self._capacity
+        try:
+            capacity = await asyncio.to_thread(self._host_capacity_sync)
+        except Exception as exc:
+            logger.warning(f"读取宿主能力失败，本次不按宿主能力截断电脑策略 | err={exc}")
+            return HostCapacity(cpus=0.0, memory_mb=0, pids=0)
+        self._capacity = capacity
+        return capacity
 
     def _image_labels_sync(self, image: str) -> Optional[dict]:
         try:

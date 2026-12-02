@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from src import protocol
-from src.computer_policy import ComputerLimits, InstanceLimits, JobLimits, Quota, Resources
+from src.computer_policy import ComputerLimits, HostCapacity, InstanceLimits, JobLimits, Quota, Resources
 from src.config import settings
 from src.manager.fs_sidecar import FsOpError
 from src.manager.inputs_cache import InputsCache
@@ -111,6 +111,8 @@ def env(tmp_path, monkeypatch):
     manager.remove_container = AsyncMock()
     manager.stop_wa_container = AsyncMock()
     manager.switch_wa_network = AsyncMock()
+    # 宿主能力读不出：不按它截断
+    manager.host_capacity = AsyncMock(return_value=HostCapacity(cpus=0.0, memory_mb=0, pids=0))
     counter = {"n": 0}
 
     async def run_wa_container(**kwargs):
@@ -1013,6 +1015,23 @@ async def test_host_ceiling_truncates_and_explains(env, monkeypatch):
     other, _ = await service.acquire(_spec(wa="wa2"))
     assert other.effective_limits["limits"] == {"memory_mb": 256, "cpus": 1.0, "pids": 1000, "shm_mb": 32}
     assert other.effective_limits["reasons"] == []
+
+
+async def test_policy_beyond_host_capacity_still_creates(env):
+    """超管把 cpus 配得比宿主核数还大：不能让所有申请失败，按宿主能力截断后照常创建并写明。"""
+    service, manager, _, _ = env
+    manager.host_capacity.return_value = HostCapacity(cpus=32.0, memory_mb=65536, pids=4194304)
+    huge = ComputerLimits(resources=Resources(memory_mb=10**6, cpus=64, pids=256))
+    instance, reused = await service.acquire(_spec(limits=huge))
+    assert not reused and instance.status == "ready"
+    created = manager.run_wa_container.await_args.kwargs["limits"].resources
+    assert (created.cpus, created.memory_mb, created.pids) == (32.0, 65536, 256)
+    reasons = instance.effective_limits["reasons"]
+    assert any("cpus" in r and "已按宿主核数截断" in r for r in reasons)
+    assert any("memory_mb" in r and "已按宿主内存截断" in r for r in reasons)
+    # 同样的请求再来：截断后的值相同，直接复用
+    again, reused = await service.acquire(_spec(limits=huge))
+    assert reused and again is instance and again.effective_limits["applied"] == "now"
 
 
 async def test_same_policy_reuses_instance(env):

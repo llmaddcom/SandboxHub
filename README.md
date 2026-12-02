@@ -881,7 +881,11 @@ unchanged and still switches live. The work-area soft cap and idle release are t
 the Hub only reports usage.
 
 Host protection stays in `config/system.yaml` as ceilings (`0` = uncapped). A request of `0` takes
-the ceiling, a ceiling of `0` takes the request, otherwise the smaller one wins and `reasons` says so:
+the ceiling, a ceiling of `0` takes the request, otherwise the smaller one wins and `reasons` says so.
+Finally, values beyond what the host actually has (Docker's `NCPU` and `MemTotal`, the kernel's
+`pid_max`; `/dev/shm` counts against memory) are cut down to it and explained in `reasons`
+(e.g. `cpus 64 超过宿主核数 32，已按宿主核数截断`) instead of failing the acquire, so one
+misconfigured value cannot lock every user out:
 
 | Key | Default | Behavior |
 | --- | --- | --- |

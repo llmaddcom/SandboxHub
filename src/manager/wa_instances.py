@@ -496,7 +496,9 @@ class WorkAreaService:
         self._require_safe(spec.sandbox_type)
         if spec.work_area_id in self._deleting:
             raise WorkAreaError(409, "work_area_deleting", "工作区正在删除")
-        wanted, reasons = resolve_limits(spec.limits, HostCeiling.from_settings(settings))
+        wanted, reasons = resolve_limits(
+            spec.limits, HostCeiling.from_settings(settings), await self._manager.host_capacity()
+        )
         async with self._locks[spec.work_area_id]:
             if spec.work_area_id in self._deleting:
                 raise WorkAreaError(409, "work_area_deleting", "工作区正在删除")

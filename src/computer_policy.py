@@ -7,7 +7,8 @@
 
 全部 0 = 不限。shm 例外：Docker 没有「不限」，0 = 取宿主默认 ``host.default_shm_mb``。不认识这些字段的
 后端不发，就是全 0。宿主天花板（system.yaml 的 ``host.*``）兜底：请求 0 取天花板，天花板 0 取请求，
-都不为 0 取较小值，截断写进 ``reasons``。
+都不为 0 取较小值，截断写进 ``reasons``。最后再按宿主实际能力（核数、内存、pid_max）截断：配错的值
+（如 cpus 超过宿主核数，Docker 会拒绝建容器）不能让所有申请失败，照常创建并写明原因。
 
 实例建好后不热改（``docker update`` 改不了 shm 和任务 env，一半能改一半不能更难解释）：值不同且实例
 空闲就重建，正忙就保留旧实例，回显它实际在用的值并标 ``applied=next_instance``。
@@ -115,6 +116,15 @@ class HostCeiling:
 
 
 @dataclass(frozen=True)
+class HostCapacity:
+    """宿主实际能力：Docker 报的核数与内存、内核 pid_max。0 = 读不出，不按它截断。"""
+
+    cpus: float
+    memory_mb: int
+    pids: int
+
+
+@dataclass(frozen=True)
 class InstanceLimits:
     """实例实际在用的资源与任务上限：建容器时定下，之后不变。"""
 
@@ -152,6 +162,11 @@ class InstanceLimits:
         return cls(resources=resources, jobs=jobs)
 
 
+def _num(value) -> str:
+    """说明里的数字：整数原样（大数不写成科学计数），小数去掉多余的 0。"""
+    return str(value) if isinstance(value, int) else f"{value:g}"
+
+
 def _cap(name: str, requested, ceiling, reasons: list[str]):
     """请求 0 → 天花板；天花板 0 → 请求；都不为 0 → 较小值（截断写进 reasons）。"""
     if not ceiling:
@@ -159,24 +174,40 @@ def _cap(name: str, requested, ceiling, reasons: list[str]):
     if not requested:
         return ceiling
     if requested > ceiling:
-        reasons.append(f"{name} 请求 {requested:g}，宿主上限 {ceiling:g}")
+        reasons.append(f"{name} 请求 {_num(requested)}，宿主上限 {_num(ceiling)}")
         return ceiling
     return requested
 
 
-def resolve(requested: ComputerLimits, host: HostCeiling) -> tuple[InstanceLimits, tuple[str, ...]]:
-    """请求值 + 宿主天花板 → 实例应使用的值与截断说明。任务上限没有宿主天花板，原样采用。"""
+def _fit(name: str, value, capacity, what: str, reasons: list[str]):
+    """超过宿主实际能力就截到能力值并写明（0 = 不限，不截；能力读不出为 0，也不截）。"""
+    if capacity and value > capacity:
+        reasons.append(f"{name} {_num(value)} 超过{what} {_num(capacity)}，已按{what}截断")
+        return capacity
+    return value
+
+
+def resolve(
+    requested: ComputerLimits, host: HostCeiling, capacity: HostCapacity
+) -> tuple[InstanceLimits, tuple[str, ...]]:
+    """请求值 + 宿主天花板 + 宿主实际能力 → 实例应使用的值与截断说明。任务上限原样采用。"""
     reasons: list[str] = []
     r = requested.resources
     memory_mb = _cap("memory_mb", r.memory_mb, host.memory_mb, reasons)
-    cpus = _cpus(_cap("cpus", r.cpus, host.cpus, reasons))
+    cpus = _cap("cpus", r.cpus, host.cpus, reasons)
     pids = _cap("pids", r.pids, host.pids, reasons)
     if r.shm_mb:
         shm_mb = _cap("shm_mb", r.shm_mb, host.shm_mb, reasons)
     else:
         # 没请求就取宿主默认；默认值超过宿主自己的天花板不算截断请求，不写说明
         shm_mb = _cap("shm_mb", host.default_shm_mb, host.shm_mb, [])
-    resources = Resources(memory_mb=memory_mb, cpus=cpus, pids=pids, shm_mb=shm_mb)
+    resources = Resources(
+        memory_mb=_fit("memory_mb", memory_mb, capacity.memory_mb, "宿主内存", reasons),
+        cpus=_cpus(_fit("cpus", cpus, capacity.cpus, "宿主核数", reasons)),
+        pids=_fit("pids", pids, capacity.pids, "宿主进程数上限", reasons),
+        # /dev/shm 是内存里的 tmpfs
+        shm_mb=_fit("shm_mb", shm_mb, capacity.memory_mb, "宿主内存", reasons),
+    )
     return InstanceLimits(resources=resources, jobs=requested.jobs), tuple(reasons)
 
 

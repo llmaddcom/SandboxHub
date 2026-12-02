@@ -5,6 +5,7 @@ import pytest
 
 from src.computer_policy import (
     ComputerLimits,
+    HostCapacity,
     HostCeiling,
     InstanceLimits,
     JobLimits,
@@ -15,6 +16,8 @@ from src.computer_policy import (
 )
 
 MIB = 1024 * 1024
+# 宿主能力读不出：不按它截断
+NO_CAPACITY = HostCapacity(cpus=0.0, memory_mb=0, pids=0)
 
 
 def _host(**kw) -> HostCeiling:
@@ -25,7 +28,7 @@ def _host(**kw) -> HostCeiling:
 
 def test_unsent_policy_is_unlimited_with_host_default_shm():
     """旧后端不发电脑策略：资源、任务全 0 = 不限，shm 取宿主默认（Docker 没有「不限」）。"""
-    limits, reasons = resolve(ComputerLimits(), _host())
+    limits, reasons = resolve(ComputerLimits(), _host(), NO_CAPACITY)
     assert limits == InstanceLimits(Resources(shm_mb=2048), JobLimits())
     assert reasons == ()
 
@@ -42,7 +45,7 @@ def test_unsent_policy_is_unlimited_with_host_default_shm():
 )
 def test_ceiling_rule(requested, ceiling, expected, truncated):
     limits, reasons = resolve(
-        ComputerLimits(resources=Resources(memory_mb=requested)), _host(memory_mb=ceiling)
+        ComputerLimits(resources=Resources(memory_mb=requested)), _host(memory_mb=ceiling), NO_CAPACITY
     )
     assert limits.resources.memory_mb == expected
     assert bool(reasons) is truncated
@@ -53,7 +56,7 @@ def test_ceiling_rule(requested, ceiling, expected, truncated):
 def test_all_resources_capped_and_jobs_passed_through():
     jobs = JobLimits(max_lifetime_seconds=5, max_live=3, ledger_retention_seconds=60, log_retention_seconds=30)
     requested = ComputerLimits(resources=Resources(memory_mb=512, cpus=4, pids=4096, shm_mb=4096), jobs=jobs)
-    limits, reasons = resolve(requested, _host(cpus=1.5, pids=1024, shm_mb=1024))
+    limits, reasons = resolve(requested, _host(cpus=1.5, pids=1024, shm_mb=1024), NO_CAPACITY)
     assert limits.resources == Resources(memory_mb=512, cpus=1.5, pids=1024, shm_mb=1024)
     assert limits.jobs == jobs  # 任务上限没有宿主天花板
     assert [r.split()[0] for r in reasons] == ["cpus", "pids", "shm_mb"]
@@ -61,7 +64,7 @@ def test_all_resources_capped_and_jobs_passed_through():
 
 def test_default_shm_is_capped_silently():
     """宿主默认 shm 超过宿主自己的天花板：取天花板，不算截断请求。"""
-    limits, reasons = resolve(ComputerLimits(), _host(shm_mb=512))
+    limits, reasons = resolve(ComputerLimits(), _host(shm_mb=512), NO_CAPACITY)
     assert limits.resources.shm_mb == 512 and reasons == ()
 
 
@@ -95,7 +98,7 @@ def test_read_back_from_container_equals_resolved(cpus):
         resources=Resources(memory_mb=512, cpus=cpus, pids=256, shm_mb=64),
         jobs=JobLimits(max_lifetime_seconds=5, max_live=3),
     )
-    wanted, _ = resolve(requested, _host())
+    wanted, _ = resolve(requested, _host(), NO_CAPACITY)
     kwargs = wanted.docker_kwargs()
     host_config = {
         "Memory": 512 * MIB,
@@ -131,3 +134,29 @@ def test_report_shape():
     }
     unknown = report(None, Quota(), applied="next_instance")
     assert unknown["limits"] is None and unknown["jobs"] is None and unknown["applied"] == "next_instance"
+
+
+def test_over_host_capacity_is_truncated_not_failed():
+    """超管配错（cpus 超过宿主核数，Docker 会拒绝建容器）：按宿主能力截断照常创建，并写明原因。"""
+    capacity = HostCapacity(cpus=32.0, memory_mb=65536, pids=4194304)
+    requested = ComputerLimits(resources=Resources(memory_mb=131072, cpus=64, pids=10**7, shm_mb=100000))
+    limits, reasons = resolve(requested, _host(), capacity)
+    assert limits.resources == Resources(memory_mb=65536, cpus=32.0, pids=4194304, shm_mb=65536)
+    assert reasons == (
+        "memory_mb 131072 超过宿主内存 65536，已按宿主内存截断",
+        "cpus 64 超过宿主核数 32，已按宿主核数截断",
+        "pids 10000000 超过宿主进程数上限 4194304，已按宿主进程数上限截断",
+        "shm_mb 100000 超过宿主内存 65536，已按宿主内存截断",
+    )
+
+
+def test_capacity_also_caps_misconfigured_ceiling_and_keeps_unlimited():
+    capacity = HostCapacity(cpus=8.0, memory_mb=4096, pids=0)
+    limits, reasons = resolve(ComputerLimits(), _host(cpus=16, default_shm_mb=8192), capacity)
+    # 天花板配得比宿主还大：同样截断说明；0 = 不限保持不限；pid_max 读不出不截
+    assert limits.resources == Resources(memory_mb=0, cpus=8.0, pids=0, shm_mb=4096)
+    assert [r.split()[0] for r in reasons] == ["cpus", "shm_mb"]
+    within, reasons = resolve(
+        ComputerLimits(resources=Resources(memory_mb=1024, cpus=2, pids=100)), _host(), capacity
+    )
+    assert within.resources == Resources(memory_mb=1024, cpus=2.0, pids=100, shm_mb=2048) and reasons == ()
