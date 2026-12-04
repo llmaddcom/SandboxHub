@@ -25,7 +25,7 @@ CI 在本机跑：开 PR 前在 worktree 里跑 `scripts/ci.sh`（约 15 秒）�
 ## 工作区
 
 - 主检出运行共享 dev Hub（:8099，tmux `cr-sandbox`）：不在主检出里开发、切分支或 pull，也不重启这个 Hub。
-- 开发用 `git worktree add` 在 `.claude/worktrees/<名字>` 下从 `origin/dev` 建分支；需要起 Hub 联调时另起隔离实例，不要复用共享 Hub。
+- 开工解决一个 issue：一个 issue 一个分支一个 worktree。用 `git worktree add` 在 `.claude/worktrees/<分支名，/ 换成 ->` 下从 `origin/dev` 建分支（`<fix|feat|chore|docs>/<issue号>-<英文短slug>`），建好立即推送；需要起 Hub 联调时另起隔离实例，不要复用共享 Hub。
 
 ## 容器 app 改动
 
@@ -35,4 +35,6 @@ CI 在本机跑：开 PR 前在 worktree 里跑 `scripts/ci.sh`（约 15 秒）�
 ## Git
 
 - 本仓没有配置本地 git 身份，提交时用 `git -c user.name=llmaddcom -c user.email=createrole.com@gmail.com commit ...`。
-- 功能分支向 `dev` 开 PR；`dev` → `main` 的 PR 即发布，需要用户确认。
+- 合并目标是 `dev`：完成后合一次 `origin/dev`，在 worktree 里跑 `scripts/ci.sh` 全部通过，PR 指向 `dev`，按通过的 SHA 合入，再删 worktree 与分支；不 force push。
+- `main` 是发布线，不直接 push。`dev` → `main` 只走 PR，可以开 PR，但合并即发布，必须等用户明确同意。
+- 后端、前端、本仓、电脑端各有自己的 CI（仓内 `scripts/ci.sh`，本机跑，不用 GitHub Actions）；跨仓改动各自过各自的 CI。
