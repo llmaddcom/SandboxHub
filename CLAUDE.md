@@ -4,10 +4,9 @@
 
 ## 测试
 
-本仓没有 CI，开 PR 前必须在本地跑全量。测试依赖：`pip install -e ".[dev]"`。
+CI 在本机跑：开 PR 前在 worktree 里跑 `scripts/ci.sh`（约 15 秒），全部通过才合。测试依赖：`pip install -e ".[dev]"`（脚本按依赖文件哈希自动补装）。
 
-- 全量（约 12 秒）：
-  `WORK_AREA_ROOT=$(mktemp -d) python -m pytest -q && PYTHONPATH=images/ubuntu python -m pytest -q images/ubuntu/tests -n auto`
+- `scripts/ci.sh` 把工作区同步进仓外快照，并行跑下面两套全量，不读 `.env`、不改仓库文件；失败的用例自动串行重跑，重跑通过记为不稳定、不算失败。用法见 `scripts/ci.sh --help`。
 - 编排层 `tests/`（unit + integration）：串行跑，不加 `-n`，串行反而更快。临时 `WORK_AREA_ROOT` 让测试不碰 `.env` 里配置的工作区。
 - 容器 app `images/ubuntu/tests`：加 `-n auto`，串行约 48 秒。
 - 开发中只跑覆盖本次改动的测试文件，不要每轮修改都跑全量。
