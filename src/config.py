@@ -329,8 +329,8 @@ class Settings(BaseSettings):
     MOUNT_READY_INTERVAL: float = 0.5
     GATEWAY_MINIO_FORWARD: bool = True
     WORK_AREA_ENABLED: bool = True
-    DOCKER_IMAGE_CODE_V2: str = "sandbox-code:2026.11.17-1"
-    DOCKER_IMAGE_UBUNTU_V2: str = "sandbox-ubuntu:2026.11.17-1"
+    DOCKER_IMAGE_CODE_V2: str = "sandbox-code:2026.12.04-1"
+    DOCKER_IMAGE_UBUNTU_V2: str = "sandbox-ubuntu:2026.12.04-1"
     DOCKER_IMAGE_FS: str = "sandbox-fs:2026.11.10-1"
     WORK_AREA_JOBS_WAIT_MAX: int = 60
     WORK_AREA_IDLE_BACKSTOP_TTL: int = 86400

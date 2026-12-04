@@ -27,6 +27,10 @@ send-keys / capture-pane / kill-window -t <job_id>`` 与仍在跑的 job 交互�
 该 job 即 detached——结束时不回写会话的 cwd / 导出环境（前台跑完的照旧回写）。活跃终端已满
 时 ``execute`` 回 409，``detail`` 为 ``{"code": "job_limit_reached", "limit", "running", "message"}``。
 
+按命令注入的环境变量（SandboxHub#117）：``execute`` 与 ``execute/stream`` 的 ``env`` 只对这条命令
+及其子进程生效，转后台后随进程有效；不进会话环境（同会话下一条命令看不到）、命令行与作业记录。
+键名不合法或由终端自管时回 400，报错只带键名。Hub 经 ``/v2/capabilities`` 的 ``shell_env`` 声明支持。
+
 兼容：请求体不带 ``wait`` 字段 = 旧契约（阻塞至结束，timeout 默认 30s / 上限 300s，
 响应含 success/output/error/system）。带 ``wait`` = job 契约（timeout 无默认、无上限）。
 两种形态的响应字段是同一超集，调用方按需取用。
@@ -41,7 +45,9 @@ from pydantic import BaseModel, Field
 from ..tools import BashTool, ToolError
 from typing import Literal
 
-from ..tools.bash import DEFAULT_WAIT, MAX_WAIT, Job, JobLimitError, scan_marked_processes
+from ..tools.bash import (
+    DEFAULT_WAIT, MAX_WAIT, Job, JobLimitError, check_job_env, scan_marked_processes,
+)
 from . import procs as procs_router
 
 # 创建终端操作路由，设置前缀和标签
@@ -97,6 +103,15 @@ class ExecuteRequest(BaseModel):
         description=(
             "后台任务：一启动即 detached，结束时不回写会话的 cwd / 导出环境。"
             "不带 wait 时按 wait=0 立即返回（不走旧契约的阻塞）。"
+        ),
+    )
+    env: dict[str, str] | None = Field(
+        default=None,
+        description=(
+            "只对这条命令生效的环境变量（如平台凭据）：命令及其子进程可见，转后台后随进程有效；"
+            "不进会话环境（同会话下一条命令看不到，会话里的同名变量也一并去掉）、命令行与作业记录。"
+            "键须是合法变量名且不是终端自管的变量（PWD、SHLVL、TMUX 等），值不得含 NUL，否则 400。"
+            "省略或 null = 不注入。"
         ),
     )
 
@@ -252,6 +267,7 @@ async def execute_command(
       输出，随后用 ``/wait`` 分段长轮询。``timeout`` 无默认无上限。多个 job 可并行。
     - 旧契约（不带 ``wait``）：阻塞至结束，``timeout`` 默认 30s / 上限 300s。
     - 同 session 的 cwd / 导出环境跨调用保留（``cd`` / ``export`` / ``source venv``）。
+    - ``env`` 只对这条命令生效，不进会话环境与作业记录。
     """
     tool = get_bash_tool()
     origin = _origin(job_origin)
@@ -259,7 +275,8 @@ async def execute_command(
         if request.wait is None and not request.background:
             # 旧契约：阻塞至结束
             job, result = await tool.execute_job(
-                request.command, timeout=request.timeout, session=request.session, origin=origin
+                request.command, timeout=request.timeout, session=request.session, origin=origin,
+                env=request.env,
             )
             payload = _job_payload(job)
             payload["output"] = result.output or ""
@@ -267,7 +284,7 @@ async def execute_command(
 
         job = await tool.submit(
             request.command, wait=request.wait or 0.0, timeout=request.timeout,
-            session=request.session, origin=origin, background=request.background,
+            session=request.session, origin=origin, background=request.background, env=request.env,
         )
         return ExecuteResponse(**_job_payload(job), success=True, system=tool.pop_notes(request.session))
     except JobLimitError as e:
@@ -344,12 +361,19 @@ async def execute_command_stream(
       data: {"type": "stdout", "chunk": "..."}
       data: {"type": "stderr", "chunk": "..."}
       data: {"type": "done"}
+
+    ``env`` 不合法在开始推流前回 400（与 ``execute`` 一致）。
     """
+    try:
+        check_job_env(request.env)
+    except ToolError as e:
+        raise HTTPException(status_code=400, detail=f"终端错误: {e.message}")
+
     async def event_gen():
         try:
             async for event in get_bash_tool().execute_stream(
                 request.command, request.timeout, session=request.session,
-                origin=_origin(job_origin),
+                origin=_origin(job_origin), env=request.env,
             ):
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
         except Exception as e:
