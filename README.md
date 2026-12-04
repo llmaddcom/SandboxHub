@@ -265,6 +265,24 @@ recorded as the job's `killed_by` (first writer wins). Every job payload carries
 `kill_reason`, `killed_by`, `ended_at` (epoch seconds, `null` while the job or a marked
 descendant may still run) and `detached`.
 
+**Per-command environment (SandboxHub#117).** `execute` and `execute/stream` accept
+`"env": {"NAME": "value", …}` (string to string; omitted or `null` = none; job contract, legacy
+form and `background` alike). The variables exist only for this command and its child processes, and stay
+valid after the job is detached or submitted with `background` until those processes exit. They do
+not reach the session: the next command in the same session cannot see them, and the saved session
+environment (`.env`) leaves those names out (a session variable of the same name, e.g. one exported
+earlier, is overridden for this command and dropped from the session). Values
+never appear on a command line (`ps`), in `.sh` / `.envin` / `.origin` / `.result`, or in the log
+unless the command prints them: the container app hands them to the job's wrapper through a
+one-off `0600` file in `/dev/shm/cr-job-env/` (memory, not the work-area-backed `/tmp`), which the
+wrapper deletes before the command starts. Keys must be valid variable names and not ones the
+terminal manages itself (`PWD`, `OLDPWD`, `SHLVL`, `TMUX`, `TMUX_PANE`, `LINES`, `COLUMNS`, `_`,
+`CR_SANDBOX_JOB_ID`, `SANDBOX_API_TOKEN`, `__cr_*`); values must not contain NUL. Otherwise the
+request gets `400` naming the key, never the value. `GET /v2/capabilities` reports `shell_env: 1`
+for this contract generation (same name and meaning as the computer client's hello capability);
+older images silently ignore `env`, so send it only when `shell_env >= 1`. The Hub forwards the
+request body unchanged.
+
 The server keeps at most `jobs.max_live` live windows (computer policy sent with each v2 acquire,
 see *Computer policy* below; `0` = unlimited).
 Exited windows are reaped before the check; when full, `execute` returns
@@ -519,7 +537,7 @@ is reachable (verified on Docker 29.2.1: container → host gateway port / LAN /
 host → container and container → container on the same network work). The container can then only
 reach the gateway container `cr-host` (`images/gateway`, alpine + socat), attached to both networks,
 which forwards exactly two platform channels to the host: MinIO (dropped once FUSE goes away) and the
-createrole API (the memory CLI and `/opt/cr/tools/cr_tools.py`). Deployment: `SANDBOX_NETWORK` must be a user-defined network
+createrole API (`/opt/cr/tools/cr_tools.py`). Deployment: `SANDBOX_NETWORK` must be a user-defined network
 (default `cr-sb-net`; delete any old `SANDBOX_NETWORK=bridge` from `.env`), `MINIO_ENDPOINT` becomes a
 host-reachable address, createrole's `SANDBOX_PLATFORM_API_BASE` becomes `http://cr-host:<port>` with
 that port listed in `SANDBOX_GATEWAY_FORWARDS`, and the gateway image is built / imported with the
@@ -739,7 +757,7 @@ acquire fails or is cancelled, references acquired by that operation are release
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /v2/capabilities?refresh=true` | Refresh isolation checks and return ready image types, per-type `procs` / `engines`, `computer_policy` and `protocol` |
+| `GET /v2/capabilities?refresh=true` | Refresh isolation checks and return ready image types, per-type `procs` / `engines`, `shell_env`, `computer_policy` and `protocol` |
 | `POST /v2/work-areas/{id}/acquire` | Allocate/reuse an instance; optional inputs and context replace views; computer policy in `limits` / `jobs` / `quota`, echoed as `effective_limits` |
 | `GET /v2/sandboxes` | Registered instances with owner/work/session/turn metadata |
 | `PUT /v2/sandboxes/{id}/inputs` | Update live inputs in place; removed grants disappear immediately |

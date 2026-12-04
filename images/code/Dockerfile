@@ -161,11 +161,12 @@ COPY code/libreoffice-recalc.xcd /usr/lib/libreoffice/share/registry/sandbox-rec
 COPY code/verify-libreoffice.py /tmp/verify-libreoffice.py
 RUN python /tmp/verify-libreoffice.py && rm -f /tmp/verify-libreoffice.py
 
-# ===== 6. 预装单文件 CLI（issue #20：memory）=====
+# ===== 6. 预装单文件 CLI =====
 # code/bin/ 下的脚本装进 /usr/local/bin（去 .py 扩展名，须自带 shebang）。
 # CLI 本体由上游仓维护，落地后丢进该目录即随镜像预装。待办、技能、外接工具不再预装
 # （#79）：平台把零依赖客户端 /opt/cr/tools/cr_tools.py 随 context 投影进来
-# （createrole_com_api#511），与镜像版本解耦。
+# （createrole_com_api#511），与镜像版本解耦。memory 已退役（#46）：后端删了长期记忆接口，
+# 平台凭据也不再落文件，只随命令注入（#117）。
 COPY code/bin/ /opt/sandbox-cli/
 RUN set -e; for f in /opt/sandbox-cli/*; do \
         case "$f" in *.md) continue;; esac; \
@@ -200,7 +201,7 @@ RUN mkdir -p /etc/sandbox && { \
       echo "- playwright 浏览器：$(ls /opt/ms-playwright | tr '\n' ' ')（headless chromium，\`playwright screenshot\` 可直接用）"; \
       echo "- 中文字体：$(fc-list :lang=zh family | sort -u | tr '\n' ';' )"; \
       echo; echo "## 命令行工具"; echo; \
-      for c in git curl wget rg fd jq tree less vim nano zip unzip xz tmux rclone gcc make pkg-config memory \
+      for c in git curl wget rg fd jq tree less vim nano zip unzip xz tmux rclone gcc make pkg-config \
                file xxd antiword catdoc xls2csv catppt pdftotext pdfinfo pdftoppm pdfimages soffice libreoffice; do \
         if command -v "$c" >/dev/null 2>&1; then echo "- $c：已装"; else echo "- $c：未装"; fi; done; \
       echo; echo "常见但**没有预装**的工具（断网时不可用，联网时可 apt-get 安装）："; \
@@ -226,8 +227,8 @@ RUN mkdir -p /etc/sandbox && { \
     } > /etc/sandbox/MANIFEST.md && \
     test "$(wc -l < /etc/sandbox/MANIFEST.md)" -gt 40 && \
     grep -q "^pandas==" /etc/sandbox/MANIFEST.md && \
-    grep -q "^- memory：已装" /etc/sandbox/MANIFEST.md && \
     ! command -v todo >/dev/null && ! command -v skills >/dev/null && ! command -v tools >/dev/null && \
+    ! command -v memory >/dev/null && \
     python3 -c 'import sys; assert sys.version_info >= (3, 8)' && \
     grep -q "^- antiword：已装" /etc/sandbox/MANIFEST.md && \
     grep -q "^- soffice：已装" /etc/sandbox/MANIFEST.md && \

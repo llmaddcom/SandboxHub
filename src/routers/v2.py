@@ -6,7 +6,7 @@ v2 接口：按工作区分配执行实例（ADR 0025）
 - ``POST /v2/sandboxes/{id}/release``             释放实例（销毁容器，工作区保留）
 - ``PUT  /v2/sandboxes/{id}/inputs|context``      就地更新只读视图（context 同时可带 v2 的 workspace_files）
 - ``GET  /v2/sandboxes/{id}/activity``            终端活性（不刷新活跃时间）
-- ``*    /v2/sandboxes/{id}/proxy/{path}``         透传到实例 API（注入每实例 token；终端任务注入来源）
+- ``*    /v2/sandboxes/{id}/proxy/{path}``         透传到实例 API（注入每实例 token；终端任务注入来源；请求体原样，含终端的按命令 env）
 - ``GET  /v2/work-areas/{id}/usage|files|files/content``  经 cr-fs 读取，不依赖实例存活
 - ``GET  /v2/work-areas/{id}/jobs``               终端任务来源清单（session_id / turn_id / 起止时间）
 - ``POST /v2/work-areas/{id}/import``             tar 导入（迁移用）

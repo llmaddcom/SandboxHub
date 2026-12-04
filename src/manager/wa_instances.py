@@ -71,6 +71,9 @@ from src.proxy.forwarder import SANDBOX_TOKEN_HEADER, close_client
 LAYOUT_VERSION = layouts.V1.version
 # 终端任务契约代次，经 /v2/capabilities 的 ``terminal_jobs`` 上报（SandboxHub#90）
 TERMINAL_JOBS_VERSION = 2
+# 按命令注入环境变量的契约代次，经 ``shell_env`` 上报（SandboxHub#117；与电脑端 hello 能力位同名同义）：
+# 1 = 终端 execute / execute/stream 收 ``env``，只对这条命令生效，不进会话环境、命令行与作业记录
+SHELL_ENV_VERSION = 1
 # 电脑策略契约代次，经 ``computer_policy`` 上报（SandboxHub#111）：1 = 认识 acquire 的 limits.shm_mb、
 # jobs、quota，并回显 effective_limits
 COMPUTER_POLICY_VERSION = 1
@@ -357,6 +360,8 @@ class WorkAreaService:
                 # 终端任务契约代次（SandboxHub#90）：2 = detach / input / kill.by、任务清单带退出码
                 # 与结束原因、/jobs 支持 wait + since 长轮询、容量已满回 job_limit_reached
                 "terminal_jobs": TERMINAL_JOBS_VERSION,
+                # 按命令注入环境变量的契约代次（SandboxHub#117）：1 = 终端 execute 收 env
+                "shell_env": SHELL_ENV_VERSION,
                 # 电脑策略契约代次（SandboxHub#111）：acquire 收 limits/jobs/quota，回显 effective_limits
                 "computer_policy": COMPUTER_POLICY_VERSION,
                 # 协议上限：后端读它，不抄（src/protocol.py）

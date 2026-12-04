@@ -275,6 +275,31 @@ async def test_proxy_round_trips_proc_requests_untagged(client, service, with_ke
     service.terminal_start.assert_not_called()
 
 
+@pytest.mark.parametrize("path", ["api/terminal/execute", "api/terminal/execute/stream"])
+async def test_proxy_passes_per_command_env_through_unchanged(client, service, with_key, path):
+    """终端的按命令 env（#117）随请求体原样到达容器；仍按终端任务打来源标。"""
+    service.get.return_value = _instance()
+    service.origin_header = MagicMock(return_value={"X-Sandbox-Job-Origin": '{"session_id":"s","turn_id":"t"}'})
+    container = FastAPI()
+
+    @container.post("/{path:path}")
+    async def echo(path: str, request: Request):
+        return {"body": await request.json(), "origin": request.headers.get("x-sandbox-job-origin")}
+
+    forwarder._client_pool["172.30.0.9"] = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=container), base_url="http://172.30.0.9:8000"
+    )
+    body = {"command": "cr_tools x", "wait": 5, "env": {"CR_SANDBOX_TOKEN": "tok-1", "CR_API_BASE": "http://api"}}
+    try:
+        async with client:
+            r = await client.post(f"/v2/sandboxes/sb_1/proxy/{path}", json=body, headers=HEADERS)
+    finally:
+        await forwarder.close_client("172.30.0.9")
+    assert r.status_code == 200
+    assert r.json() == {"body": body, "origin": '{"session_id":"s","turn_id":"t"}'}
+    service.terminal_start.assert_called_once()
+
+
 async def test_policy_apply_broadcasts_to_v2_instances(client, service, with_key):
     service.apply_network_all = AsyncMock(return_value=([{"sandbox_id": "sb_1", "work_area_id": "wa1"}], []))
     async with client:

@@ -255,6 +255,8 @@ curl -X POST http://localhost:8088/v1/sandboxes/sb_abc123/proxy/api/terminal/kil
 
 **后台任务（SandboxHub#90）**：调用方不再等的 job 称为 detached——`execute` 带 `"background": true`（立即返回；不带 `wait` 时按 `wait=0`，不走旧契约的阻塞），或对在跑的 job 调 `POST /api/terminal/detach {"job_id"}`（幂等，已结束的无操作）。detached 的 job 结束时**不回写**会话的 cwd / 导出环境（否则会盖掉之后前台命令留下的状态），前台跑完的照旧回写。`POST /api/terminal/input {"job_id", "text", "enter": true, "cursor"?}` 把 `text` 按字面输入到在跑 job 的终端（不解释按键名），`enter` 为真时再按回车，返回输入之后的增量输出；job 不存在回 404，已结束回 409。`kill` 可带 `by`（`model` | `user` | `platform`），记为 job 的 `killed_by`（先到先得）。job 响应都带 `exit_code`、`kill_reason`、`killed_by`、`ended_at`（epoch 秒，job 或其带标记的后代可能还在跑时为 `null`）与 `detached`。
 
+**按命令注入环境变量（SandboxHub#117）**：`execute` 与 `execute/stream` 收 `"env": {"名字": "值", …}`（字符串到字符串，省略或 `null` = 不注入；job 契约、旧形态、`background` 都认）。这些变量只在这条命令及其子进程里可见，命令转后台（`background` 或 `detach`）后照常有效，直到进程结束。它们不进会话：同会话的下一条命令看不到，保存的会话环境（`.env`）剔除这些名字（会话里已有的同名变量，如早先 `export` 的，本条命令以 `env` 为准，之后也从会话里去掉）。值不出现在命令行（`ps`）、`.sh` / `.envin` / `.origin` / `.result` 里，命令自己不打印就不进日志：容器 app 把它们写进 `/dev/shm/cr-job-env/` 下的一次性 `0600` 文件（内存，不是绑在工作区上的 `/tmp`）交给包装脚本，脚本读完即删、再跑命令。键须是合法变量名，且不是终端自管的变量（`PWD`、`OLDPWD`、`SHLVL`、`TMUX`、`TMUX_PANE`、`LINES`、`COLUMNS`、`_`、`CR_SANDBOX_JOB_ID`、`SANDBOX_API_TOKEN`、`__cr_*`），值不得含 NUL，否则回 `400`，报错只带键名、不带值。`GET /v2/capabilities` 以 `shell_env: 1` 标识这一代契约（与电脑端 hello 能力位同名同义）；旧镜像会静默忽略 `env`，只在 `shell_env >= 1` 时才发。Hub 转发时请求体原样透传。
+
 v2 的 `GET /v2/work-areas/{id}/jobs` 每条任务同样带这四个结果字段；实例停止或删除时仍未结束、也没有退出码与原因的任务记 `kill_reason: "instance_gone"`。响应带 `cursor`；`?wait=<秒>&since=<cursor>` 为长轮询：`since` 之后有任务结束即返回，否则等满 `wait`（上限 `work_area.jobs_wait_max`，默认 60，`0` = 不限，经 `protocol.jobs_feed.wait_max_seconds` 上报），不带 `wait` 时立即返回。`GET /v2/capabilities` 以 `terminal_jobs: 2` 标识这一代契约。任务存活上限、在跑数、清单与日志保留期由电脑策略的 `jobs` 块随 acquire 下发（默认全 0 = 不限）。
 
 `POST /api/file/view` 支持 `max_chars`（默认 16000）与 `column`（默认 0）。返回 `path`、`next_offset`、`next_column`、`truncated` 与 `total_lines`；后者仅读到文件末尾时可知，否则为 null。按返回位置继续，超长单行可能仍在同一 `next_offset`，须同时传回 `next_column`。读取在后台线程中逐片进行，不将整文件载入内存；页正文不再叠加固定截断，调用方也应保留该分页结果。旧客户端仍可从正文末尾取得准确续读参数。二进制文件（前 8 KiB 含 NUL 字节，或是 zip/OLE2/PDF 文件头）直接返回 400，`detail` 为 `查看文件失败: binary_file: <路径> 是二进制文件，不能按文本查看（codec can't decode）`，不再返回带行号的乱码。
@@ -479,7 +481,7 @@ SandboxHub **没有**运行时覆盖这些源的配置旋钮。客户内网有�
 Docker ≥ 28 连宿主自身也不可达（本仓在 Docker 29.2.1 实测：容器到宿主网关端口、局域网、
 公网、DNS 全部失败；宿主到容器、容器到同网容器正常）。此时容器只能到达同样接在两张网上的
 网关容器 `cr-host`（`images/gateway`，alpine + socat），它只转发两类平台通道到宿主：MinIO
-（去 FUSE 后删除）与 createrole API（memory CLI 与 `/opt/cr/tools/cr_tools.py` 回连）。
+（去 FUSE 后删除）与 createrole API（`/opt/cr/tools/cr_tools.py` 回连）。
 
 部署要点：
 - `SANDBOX_NETWORK` 须是用户自定义网络（默认 `cr-sb-net`，Hub 自动创建）；旧 `.env` 里的
