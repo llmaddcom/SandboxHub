@@ -21,6 +21,7 @@ from fastapi import FastAPI, APIRouter, Request
 from fastapi.responses import JSONResponse
 from loguru import logger
 
+from . import protocol
 from .config import settings
 from .manager.container_manager import ContainerManager
 from .manager.fs_sidecar import FsSidecar
@@ -37,6 +38,8 @@ from .proxy.forwarder import close_all_clients
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # ── startup ──────────────────────────────────────────────────────────────
+    # 超时链不变量：代理读超时盖不住容器最长请求就拒绝启动（长命令会被掐成 502）
+    protocol.check_proxy_timeout(settings.PROXY_READ_TIMEOUT)
     container_manager = ContainerManager()
     registry = SandboxRegistry()
     warm_pool = WarmPool(container_manager)

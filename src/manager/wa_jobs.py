@@ -16,7 +16,8 @@
 - 结果（SandboxHub#90）：容器随清单回报退出码、终止原因、谁停的、是否 detached（后台任务），
   台账照记；实例没了仍未结束的任务记 ``kill_reason=instance_gone``。每有任务结束，台账的结束
   序号 ``seq`` 加一，``/jobs`` 的 ``cursor`` 即此序号，供调用方长轮询「有没有新结束的任务」。
-- 清理：结束超过 ``WORK_AREA_JOB_LEDGER_RETENTION`` 的任务与 gap 删除（0 = 不清理）。
+- 清理：结束超过保留期的任务与 gap 删除（0 = 不清理）。保留期跟随该工作区实例实际在用的电脑策略
+  （acquire 的 ``jobs.ledger_retention_seconds``，与容器内任务清单同一个值），记在台账文件里。
 
 所有时间在台账内为 epoch 秒（float），对外格式化为带 ``Z`` 的 ISO-8601 UTC。
 """
@@ -33,7 +34,6 @@ from typing import Optional
 
 from loguru import logger
 
-from src.config import settings
 from src.manager.paths import require_id
 
 SCHEMA_VERSION = 1
@@ -50,11 +50,6 @@ REASON_INSTANCE_GONE = "instance_gone"
 
 def iso_utc(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def retention_seconds() -> float:
-    """已结束任务与 gap 的保留时长（秒）；0 = 不清理。"""
-    return float(max(0, settings.WORK_AREA_JOB_LEDGER_RETENTION))
 
 
 @dataclass(frozen=True)
@@ -200,6 +195,13 @@ class JobLedger:
         self._cache.pop(work_area_id, None)
         self._path(work_area_id).unlink(missing_ok=True)
 
+    def set_retention(self, work_area_id: str, seconds: int, now: float) -> None:
+        """已结束任务与 gap 的保留期（秒，0 = 不清理），随 acquire 更新为实例实际在用的值。"""
+        ledger = self._load(work_area_id, now)
+        if ledger.get("retention_seconds", 0) != seconds:
+            ledger["retention_seconds"] = seconds
+            self._save(work_area_id)
+
     # ── 启动打点（proxy）─────────────────────────────────────────────────────
 
     def start_begin(self, work_area_id: str, sandbox_id: str, now: float) -> None:
@@ -320,8 +322,9 @@ class JobLedger:
 
     @staticmethod
     def _prune(ledger: dict, now: float) -> bool:
-        retention = retention_seconds()
-        if retention <= 0:
+        # 没记过保留期（还没有带电脑策略的 acquire）按 0 = 不清理
+        retention = ledger.get("retention_seconds", 0)
+        if not isinstance(retention, (int, float)) or retention <= 0:
             return False
         cutoff = now - retention
         jobs = ledger["jobs"]

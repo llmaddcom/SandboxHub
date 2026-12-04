@@ -22,6 +22,9 @@
   信号致死为 128+N）；结束后窗口即销毁，日志保留。
 - ``timeout``：无默认、无上限。到期先 SIGINT，宽限后 SIGKILL 整个进程组。
 - ``wait``：调用方单次最多等待秒数（默认 30，上限 120），到点先返回 running。
+- 按命令注入的环境变量（``env``，SandboxHub#117）：只对这条命令及其子进程生效。值经内存 tmpfs
+  里的一次性文件交给包装脚本（脚本读完即删，命令行里只有路径），保存会话环境时剔除这些键，
+  所以同会话的下一条命令看不到，``.envin`` / ``.env`` 与作业记录里也没有；转后台后随进程有效。
 - 兼容旧形态：``BashTool.execute(command, timeout)`` 阻塞至结束（默认 30s、最大 300s），
   返回 ToolResult；``execute_stream`` 按行 SSE。
 """
@@ -87,11 +90,13 @@ JOB_ACTIVITY_ENV = "CR_SANDBOX_JOB_ID"
 PROC_ROOT = Path("/proc")
 _JOB_ACTIVITY_RE = re.compile(rb"(?:^|\x00)CR_SANDBOX_JOB_ID=(j_[0-9A-HJKMNP-TV-Z]{26})(?:\x00|$)")
 # 控制面凭据：只供本应用校验调用方，不进租户 shell（与 procs 一致，#96）。
-# 租户调平台工具用的 CR_SANDBOX_TOKEN / CR_API_BASE 由后端按会话注入，不在此列。
+# 租户调平台工具用的 CR_SANDBOX_TOKEN / CR_API_BASE 由后端随命令经 ``env`` 注入（#117），不在此列。
 _CONTROL_ENV = frozenset({"SANDBOX_API_TOKEN"})
 _ENV_SKIP = {"_", "PWD", "OLDPWD", "SHLVL", "TMUX", "TMUX_PANE", "LINES", "COLUMNS", JOB_ACTIVITY_ENV,
              *_CONTROL_ENV}
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# 按命令注入的环境变量交给包装脚本的地方：内存 tmpfs，不放 JOB_DIR（v2 实例的 /tmp 绑在宿主工作区目录上）。
+JOB_ENV_DIR = Path("/dev/shm/cr-job-env")  # const(security): 注入的值只过内存，不落宿主盘
 
 
 def count_marked_processes() -> int:
@@ -153,28 +158,52 @@ def scan_marked(marker: re.Pattern) -> list[str]:
         raise ToolError("部分进程活性无法确认，保留现有任务。")
     return found
 
-# job 包装脚本（经 script 在 PTY 里由 bash 执行）：$1 = 状态文件基名。
-# 先落 pid（kill 用），载入上一 job 的导出环境，EXIT trap 保证 exit / 报错 / SIGINT 后
+# job 包装脚本（经 script 在 PTY 里由 bash 执行）：$1 = 状态文件基名，$2 = 按命令注入的环境变量文件
+# （可无）。先落 pid（kill 用），载入上一 job 的导出环境，EXIT trap 保证 exit / 报错 / SIGINT 后
 # 仍能保存 cwd / env 与退出码（.rc）。退出码以 .rc 为准：tmux 3.2a 的 pane_dead_status
 # 会偶发永久为空，只作兜底（SIGKILL 致死无 trap 时）。INT/TERM 显式 exit 130/143：
 # 否则 bash 被信号打断后 EXIT trap 里的 $? 是 0，退出码会失真。
+# 注入的变量（#117）：导出后立即删文件再跑命令；存 env 时 ``-u`` 剔除这些键，值不进 .env。
+# 文件不在（被删了）就不跑命令，以免命令在缺变量的情况下照常执行。
 _WRAPPER = """\
-__cr_state="$1"; set --
+__cr_state="$1"; __cr_envfile="$2"; set --
 echo $$ > "$__cr_state.pid"
 if [ -s "$__cr_state.envin" ]; then
   while IFS= read -r -d '' __cr_kv; do export -- "$__cr_kv" 2>/dev/null; done < "$__cr_state.envin"
 fi
-unset __cr_kv
+__cr_drop=()
 __cr_save() {
   __cr_rc=$?
-  pwd -P > "$__cr_state.cwd" 2>/dev/null; env -0 > "$__cr_state.env" 2>/dev/null
+  pwd -P > "$__cr_state.cwd" 2>/dev/null; env -0 "${__cr_drop[@]}" > "$__cr_state.env" 2>/dev/null
   echo "$__cr_rc" > "$__cr_state.rc"
 }
 trap __cr_save EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+if [ -n "$__cr_envfile" ]; then
+  if [ ! -r "$__cr_envfile" ]; then echo "本条命令的环境变量没有送达，命令未执行。" >&2; exit 125; fi
+  while IFS= read -r -d '' __cr_kv; do
+    __cr_drop+=(-u "${__cr_kv%%=*}"); export -- "$__cr_kv"
+  done < "$__cr_envfile"
+  rm -f -- "$__cr_envfile"
+fi
+unset __cr_kv __cr_envfile
 . "$__cr_state.sh"
 """
+
+
+def check_job_env(env: dict[str, str] | None) -> dict[str, str]:
+    """校验按命令注入的环境变量（#117）；不合法抛 ToolError，报错只带键名、不带值。"""
+    env = dict(env or {})
+    for key, value in env.items():
+        if not isinstance(key, str) or not _ENV_NAME_RE.match(key):
+            raise ToolError(f"env 的键不是合法的环境变量名：{key!r}")
+        if key in _ENV_SKIP or key.startswith("__cr_"):   # __cr_ 前缀是包装脚本的内部变量
+            raise ToolError(f"env 的键由终端自己维护，不能按命令注入：{key}")
+        if not isinstance(value, str) or "\0" in value:
+            raise ToolError(f"env 的值须是不含 NUL 的字符串：{key}")
+    return env
+
 
 # script(1) 在日志首尾写的标记行（util-linux 2.37/2.38 均如此，-q 只静默终端）；读日志时剥离
 _SCRIPT_HEADER = b"Script started on "
@@ -297,6 +326,8 @@ class Job:
     detached: bool = False
     # 谁要求终止的："model" | "user" | "platform"；未说明或自然结束为 None
     killed_by: str | None = None
+    # 按命令注入的环境变量的键（只记名字，不留值）：回写会话环境时剔除
+    env_keys: tuple[str, ...] = ()
     dead_ticks: int = 0
     sigkilled: bool = False             # 我方已对进程组发过 SIGKILL（退出码兜底 137）
     done: asyncio.Event = field(default_factory=asyncio.Event)
@@ -326,6 +357,11 @@ class Job:
         except ValueError:
             return None
 
+    @property
+    def env_path(self) -> Path:
+        """按命令注入的环境变量交给包装脚本的文件（脚本读完即删）。"""
+        return JOB_ENV_DIR / self.id
+
     def log_size(self) -> int:
         try:
             return self.log_path.stat().st_size
@@ -350,7 +386,8 @@ class Job:
         end = size if end is None else min(end, size)
         start = min(max(start, 0), end)
         if start == 0 and end > 0:
-            head = self._raw_span(0, min(end, 512))
+            # 头标记行带完整命令行（状态文件与注入变量文件的路径），目录深时超过几百字节
+            head = self._raw_span(0, min(end, 4096))
             if head.startswith(_SCRIPT_HEADER):
                 nl = head.find(b"\n")
                 if nl >= 0:
@@ -500,19 +537,23 @@ class JobSession:
     # ------------------------------------------------------------------ 提交
     async def start_job(self, command: str, timeout: float | None = None,
                         session: str | None = None, origin: dict | None = None,
-                        background: bool = False) -> Job:
+                        background: bool = False, env: dict[str, str] | None = None) -> Job:
         # 容量检查与创建窗口原子化，避免并发提交越过窗口上限。
         async with self._submit_lock:
-            return await self._start_job(command, timeout, session, origin, background)
+            return await self._start_job(command, timeout, session, origin, background, env)
 
     async def _start_job(self, command: str, timeout: float | None,
                          session: str | None, origin: dict | None = None,
-                         background: bool = False) -> Job:
-        """在该 session 的 tmux 会话里开一个窗口跑命令；返回 running 的 job。"""
+                         background: bool = False, env: dict[str, str] | None = None) -> Job:
+        """在该 session 的 tmux 会话里开一个窗口跑命令；返回 running 的 job。
+
+        ``env`` 只对这条命令生效（#117），不进会话环境与作业记录。
+        """
         if not command:
             raise ToolError("未提供命令。")
         if timeout is not None and timeout <= 0:
             raise ToolError("timeout 必须大于 0。")
+        env = check_job_env(env)
         st = self.state(session)
         await self._reap_windows()
 
@@ -527,6 +568,7 @@ class JobSession:
             timeout=timeout,
             origin=origin,
             detached=background,
+            env_keys=tuple(env),
         )
         base.with_suffix(".sh").write_text(command + "\n")
         base.with_suffix(".run.sh").write_text(_WRAPPER)
@@ -544,6 +586,9 @@ class JobSession:
             f"/bin/bash --noprofile --norc {shlex.quote(str(base.with_suffix('.run.sh')))} "
             f"{shlex.quote(str(base))}"
         )
+        if env:
+            self._write_job_env(job, env)
+            inner += f" {shlex.quote(str(job.env_path))}"
         window_cmd = f"exec script -q -f -e -c {shlex.quote(inner)} {shlex.quote(str(job.log_path))}"
         # 来源先于进程落盘：台账不会漏掉已经在跑的 job
         self._write_origin(job)
@@ -555,6 +600,7 @@ class JobSession:
         except BaseException:
             base.with_suffix(".origin").unlink(missing_ok=True)
             base.with_suffix(".detached").unlink(missing_ok=True)
+            job.env_path.unlink(missing_ok=True)
             raise
         finally:
             self._starting.discard(job_id)
@@ -563,6 +609,21 @@ class JobSession:
         self._prune()
         self._ensure_supervisor()
         return job
+
+    @staticmethod
+    def _write_job_env(job: Job, env: dict[str, str]) -> None:
+        """把注入的变量写进只有本进程用户可读的一次性文件（包装脚本读完即删）。"""
+        data = b"".join(f"{k}={v}".encode(errors="replace") + b"\0" for k, v in env.items())
+        try:
+            JOB_ENV_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(job.env_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, data)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            job.env_path.unlink(missing_ok=True)
+            raise ToolError(f"无法交付本条命令的环境变量，命令未执行：{exc.strerror or exc}") from exc
 
     async def _open_window(self, session: str, name: str, cwd: str, command: str) -> str:
         """session 存在则 new-window，否则 new-session（顺带套 server 选项）；返回 pane_id。"""
@@ -648,6 +709,9 @@ class JobSession:
         job.kill_reason = kill_reason
         job.status = STATUS_KILLED if kill_reason else STATUS_EXITED
         job.finished_at = time.time()
+        if job.env_keys:
+            # 兜底：包装脚本没来得及读（起步即被杀）时，注入的变量也不留在内存盘上
+            job.env_path.unlink(missing_ok=True)
         if not job.detached:
             # detached 的任务不回写：它启动时的 cwd / 环境快照早已过时，回写会盖掉之后前台命令的状态
             self._load_state(job)
@@ -738,6 +802,9 @@ class JobSession:
             if k in _ENV_SKIP or not _ENV_NAME_RE.match(k):
                 continue
             env[k] = v
+        for k in job.env_keys:
+            # 按命令注入的键不进会话（包装脚本存 env 时已剔除，这里再兜一次）；会话里原有的同名变量一并去掉
+            env.pop(k, None)
         if env:
             st.env = env
 
@@ -1006,10 +1073,11 @@ class BashTool:
     # ------------------------------------------------------------------ job 契约
     async def submit(self, command: str, wait: float = DEFAULT_WAIT, timeout: float | None = None,
                      session: str | None = None, origin: dict | None = None,
-                     background: bool = False) -> Job:
-        """提交命令并最多等 wait 秒（上限 MAX_WAIT）；``background`` 的任务一启动即 detached。"""
+                     background: bool = False, env: dict[str, str] | None = None) -> Job:
+        """提交命令并最多等 wait 秒（上限 MAX_WAIT）；``background`` 的任务一启动即 detached；
+        ``env`` 只对这条命令生效。"""
         job = await self.session.start_job(
-            command, timeout=timeout, session=session, origin=origin, background=background
+            command, timeout=timeout, session=session, origin=origin, background=background, env=env
         )
         await self.session.wait(job, min(max(wait, 0.0), MAX_WAIT))
         return job
@@ -1047,17 +1115,19 @@ class BashTool:
 
     # ------------------------------------------------------------------ 旧契约
     async def _start_legacy(self, command: str, timeout: float | None,
-                            session: str | None = None,
-                            origin: dict | None = None) -> tuple[Job, float]:
+                            session: str | None = None, origin: dict | None = None,
+                            env: dict[str, str] | None = None) -> tuple[Job, float]:
         effective = DEFAULT_TIMEOUT if timeout is None else min(timeout, MAX_TIMEOUT)
-        job = await self.session.start_job(command, timeout=effective, session=session, origin=origin)
+        job = await self.session.start_job(
+            command, timeout=effective, session=session, origin=origin, env=env
+        )
         return job, effective
 
     async def execute_job(self, command: str, timeout: float | None = None,
-                          session: str | None = None,
-                          origin: dict | None = None) -> tuple[Job, ToolResult]:
+                          session: str | None = None, origin: dict | None = None,
+                          env: dict[str, str] | None = None) -> tuple[Job, ToolResult]:
         """旧契约：阻塞至命令结束（默认 30s、最大 300s 超时），返回 (Job, ToolResult)。"""
-        job, effective = await self._start_legacy(command, timeout, session, origin)
+        job, effective = await self._start_legacy(command, timeout, session, origin, env)
         await job.done.wait()
         output, _ = job.read(0)
         if job.kill_reason == "timeout":
@@ -1076,9 +1146,10 @@ class BashTool:
             self._session.close()
 
     async def execute_stream(self, command: str, timeout: float | None = None,
-                             session: str | None = None, origin: dict | None = None):
+                             session: str | None = None, origin: dict | None = None,
+                             env: dict[str, str] | None = None):
         """旧契约 SSE：按行推送日志增量；事件 {"type": "stdout"|"stderr"|"done"}。"""
-        job, effective = await self._start_legacy(command, timeout, session, origin)
+        job, effective = await self._start_legacy(command, timeout, session, origin, env)
         note = self.pop_notes(session)
         if note:
             yield {"type": "stderr", "chunk": note}

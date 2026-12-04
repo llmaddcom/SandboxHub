@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 import httpx
 from loguru import logger
 
-from src.config import settings
+from src.config import SANDBOX_API_PORT, settings
 from src.manager.container_manager import ContainerManager
 from src.manager.registry import SandboxRegistry
 from src.manager.warm_pool import WarmPool
@@ -237,7 +237,7 @@ class SandboxReconciler:
         try:
             async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
                 response = await client.get(
-                    f"http://{container_ip}:{settings.SANDBOX_API_PORT}/api/terminal/activity"
+                    f"http://{container_ip}:{SANDBOX_API_PORT}/api/terminal/activity"
                 )
                 response.raise_for_status()
                 data = response.json()
@@ -288,7 +288,7 @@ class SandboxReconciler:
 
         旧镜像的 health 无 app_version 字段，返回 "unknown"（视为漂移）。
         """
-        url = f"http://{container_ip}:{settings.SANDBOX_API_PORT}/api/system/health"
+        url = f"http://{container_ip}:{SANDBOX_API_PORT}/api/system/health"
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
                 resp = await client.get(url)

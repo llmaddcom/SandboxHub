@@ -13,7 +13,7 @@ import httpx
 from fastapi import Request, Response
 from loguru import logger
 
-from src.config import settings
+from src.config import SANDBOX_API_PORT, settings
 
 # 模块级连接池，按容器 IP 缓存 client
 _client_pool: dict[str, httpx.AsyncClient] = {}
@@ -33,7 +33,7 @@ _SKIP_RESP_HEADERS = {"transfer-encoding", "content-encoding"}
 def _get_client(container_ip: str) -> httpx.AsyncClient:
     if container_ip not in _client_pool:
         _client_pool[container_ip] = httpx.AsyncClient(
-            base_url=f"http://{container_ip}:{settings.SANDBOX_API_PORT}",
+            base_url=f"http://{container_ip}:{SANDBOX_API_PORT}",
             # 读超时须覆盖终端单次请求的最长时长（旧契约 timeout 上限 300s；job 契约
             # wait 上限 120s，issue #30）+ 回传余量，否则长命令被代理层先掐断成 502；
             # 建连超时独立收紧，让「容器已死」快速失败。

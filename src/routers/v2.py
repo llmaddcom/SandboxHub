@@ -6,7 +6,7 @@ v2 接口：按工作区分配执行实例（ADR 0025）
 - ``POST /v2/sandboxes/{id}/release``             释放实例（销毁容器，工作区保留）
 - ``PUT  /v2/sandboxes/{id}/inputs|context``      就地更新只读视图（context 同时可带 v2 的 workspace_files）
 - ``GET  /v2/sandboxes/{id}/activity``            终端活性（不刷新活跃时间）
-- ``*    /v2/sandboxes/{id}/proxy/{path}``         透传到实例 API（注入每实例 token；终端任务注入来源）
+- ``*    /v2/sandboxes/{id}/proxy/{path}``         透传到实例 API（注入每实例 token；终端任务注入来源；请求体原样，含终端的按命令 env）
 - ``GET  /v2/work-areas/{id}/usage|files|files/content``  经 cr-fs 读取，不依赖实例存活
 - ``GET  /v2/work-areas/{id}/jobs``               终端任务来源清单（session_id / turn_id / 起止时间）
 - ``POST /v2/work-areas/{id}/import``             tar 导入（迁移用）
@@ -28,6 +28,8 @@ from loguru import logger
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
+from src import protocol
+from src.computer_policy import ComputerLimits, JobLimits, Quota, Resources
 from src.config import settings
 from src.manager import layouts
 from src.manager.fs_sidecar import FsOpError
@@ -96,7 +98,7 @@ def _fs_error(exc: FsOpError) -> JSONResponse:
 
 class ChecksumsRequest(BaseModel):
     paths: list[Annotated[str, Field(min_length=1, max_length=1024)]] = Field(
-        min_length=1, max_length=128
+        min_length=1, max_length=protocol.CHECKSUMS_MAX_PATHS
     )
 
 
@@ -117,10 +119,35 @@ class InputFileModel(BaseModel):
     size: int = Field(ge=0)
 
 
+# ── 电脑策略（SandboxHub#111）：缺省或 0 = 不限；Hub 按宿主天花板截断后执行，响应回显 effective_limits ──
+
+
 class LimitsModel(BaseModel):
+    """实例资源。保持平铺（旧 Hub 的这个模型每个字段都是数字，嵌套对象会被拒）。"""
+
     memory_mb: int = Field(default=0, ge=0)
     cpus: float = Field(default=0, ge=0)
     pids: int = Field(default=0, ge=0)
+    # /dev/shm 大小；0 = 宿主默认（host.default_shm_mb），Docker 没有「不限」
+    shm_mb: int = Field(default=0, ge=0)
+
+
+class JobsModel(BaseModel):
+    """实例内终端任务的上限（注入容器 app）。"""
+
+    schema_version: int = 1
+    max_lifetime_seconds: int = Field(default=0, ge=0)
+    max_live: int = Field(default=0, ge=0)
+    ledger_retention_seconds: int = Field(default=0, ge=0)
+    log_retention_seconds: int = Field(default=0, ge=0)
+
+
+class QuotaModel(BaseModel):
+    """同时存活的实例数配额（占名额时执行）。"""
+
+    schema_version: int = 1
+    max_per_role: int = Field(default=0, ge=0)
+    max_per_user: int = Field(default=0, ge=0)
 
 
 class TmpPolicyModel(BaseModel):
@@ -148,6 +175,8 @@ class AcquireV2Request(BaseModel):
     env: Optional[dict[str, str]] = None
     policy: Optional[v1.PolicySpec] = None
     limits: LimitsModel = LimitsModel()
+    jobs: JobsModel = JobsModel()
+    quota: QuotaModel = QuotaModel()
     # 布局 v2：实例 /tmp 的清理规则。给出时 /tmp 落在工作区的宿主目录；None = /tmp 仍是容器临时层
     tmp: Optional[TmpPolicyModel] = None
 
@@ -165,6 +194,21 @@ class ContextRequest(BaseModel):
 class DrainRequest(BaseModel):
     wait_seconds: int = Field(default=600, ge=0, le=3600)
     force: bool = False
+
+
+def _computer_limits(req: AcquireV2Request) -> ComputerLimits:
+    return ComputerLimits(
+        resources=Resources(
+            memory_mb=req.limits.memory_mb, cpus=req.limits.cpus, pids=req.limits.pids, shm_mb=req.limits.shm_mb
+        ),
+        jobs=JobLimits(
+            max_lifetime_seconds=req.jobs.max_lifetime_seconds,
+            max_live=req.jobs.max_live,
+            ledger_retention_seconds=req.jobs.ledger_retention_seconds,
+            log_retention_seconds=req.jobs.log_retention_seconds,
+        ),
+        quota=Quota(max_per_role=req.quota.max_per_role, max_per_user=req.quota.max_per_user),
+    )
 
 
 def _input_specs(files: Optional[list[InputFileModel]]) -> Optional[list[InputFileSpec]]:
@@ -228,7 +272,7 @@ async def acquire(work_area_id: str, req: AcquireV2Request):
         workspace_files=req.workspace_files,
         env=req.env,
         network_mode=mode,
-        limits=req.limits.model_dump(),
+        limits=_computer_limits(req),
         tmp=(
             TmpPolicy(
                 clear_on_release=req.tmp.clear_on_release,
@@ -249,6 +293,8 @@ async def acquire(work_area_id: str, req: AcquireV2Request):
         "reused": reused,
         "effective": service.effective_report(instance),
         "effective_policy": effective_policy.model_dump(),
+        # 电脑策略的实际生效值：applied=next_instance 表示实例正忙、仍按上面的旧值运行
+        "effective_limits": instance.effective_limits,
     }
 
 

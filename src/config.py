@@ -16,12 +16,13 @@ import ipaddress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import urlsplit
 
 import yaml
 from loguru import logger
-from pydantic import TypeAdapter, ValidationError
+from pydantic import Field, TypeAdapter, ValidationError
+from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -45,7 +46,6 @@ SYSTEM_KNOBS: tuple[SystemKnob, ...] = (
     SystemKnob("warm_pool.ubuntu", "WARM_POOL_UBUNTU", "ubuntu 预热容器数"),
     SystemKnob("warm_pool.code", "WARM_POOL_CODE", "code 预热容器数"),
     SystemKnob("warm_pool.maintain_interval", "POOL_MAINTAIN_INTERVAL", "预热池补齐检查间隔（秒）"),
-    SystemKnob("sandbox.api_port", "SANDBOX_API_PORT", "容器内沙盒 FastAPI 端口"),
     SystemKnob("sandbox.idle_ttl", "SANDBOX_IDLE_TTL", "已分配沙盒闲置回收阈值（秒，0=关闭）"),
     SystemKnob("sandbox.file_upload_max_bytes", "FILE_UPLOAD_MAX_BYTES", "容器文件上传上限（字节，0=不限）"),
     SystemKnob("reconcile.interval", "RECONCILE_INTERVAL", "周期对账间隔（秒）"),
@@ -65,25 +65,78 @@ SYSTEM_KNOBS: tuple[SystemKnob, ...] = (
     SystemKnob("work_area.image_code", "DOCKER_IMAGE_CODE_V2", "v2 code 实例镜像（须带 sandboxhub.api_auth=1）"),
     SystemKnob("work_area.image_ubuntu", "DOCKER_IMAGE_UBUNTU_V2", "v2 desktop 实例镜像（须带 sandboxhub.api_auth=1）"),
     SystemKnob("work_area.image_fs", "DOCKER_IMAGE_FS", "cr-fs 特权 sidecar 镜像"),
-    SystemKnob("work_area.max_per_role", "WORK_AREA_MAX_PER_ROLE", "每个数字人同时存活的实例上限"),
-    SystemKnob("work_area.max_per_user", "WORK_AREA_MAX_PER_USER", "每个用户同时存活的实例上限"),
-    SystemKnob("work_area.job_max_lifetime", "WORK_AREA_JOB_MAX_LIFETIME", "实例内单个后台 job 最长存活（秒，0=不限）"),
-    SystemKnob("work_area.max_live_jobs", "WORK_AREA_MAX_LIVE_JOBS", "实例内同时在跑的终端任务上限，满了拒绝新任务（0=不限）"),
     SystemKnob("work_area.jobs_wait_max", "WORK_AREA_JOBS_WAIT_MAX", "/v2/work-areas/{id}/jobs 长轮询单次最多等多久（秒，0=不限）"),
-    SystemKnob("work_area.job_ledger_retention", "WORK_AREA_JOB_LEDGER_RETENTION", "已结束任务在任务清单里保留多久（秒，0=不清理）"),
-    SystemKnob("work_area.job_log_retention", "WORK_AREA_JOB_LOG_RETENTION", "已结束任务的日志文件在实例里保留多久（秒，0=不清理）"),
     SystemKnob("work_area.idle_backstop_ttl", "WORK_AREA_IDLE_BACKSTOP_TTL", "Hub 兜底回收：无 API 往来超过此时长删实例（秒，0=关闭）"),
-    SystemKnob("work_area.idle_release_seconds", "WORK_AREA_IDLE_RELEASE_SECONDS", "平台侧空闲回收：回合结束且无后台 job 后空闲多久释放实例（秒，经 capabilities 下发给平台）"),
-    SystemKnob("work_area.soft_cap_bytes", "WORK_AREA_SOFT_CAP_BYTES", "工作区软上限（字节，平台在写类工具执行前检查，0=不限）"),
     SystemKnob("work_area.selftest_interval", "WORK_AREA_SELFTEST_INTERVAL", "隔离自检周期（秒）"),
     SystemKnob("work_area.inputs_cache_max_bytes", "INPUTS_CACHE_MAX_BYTES", "inputs blob 缓存总量上限（字节，0=不限）"),
     SystemKnob("work_area.unmount_grace_seconds", "ROLE_MOUNT_UNMOUNT_GRACE", "角色目录挂载引用归零后延迟卸载（秒）"),
     SystemKnob("work_area.list_max_files", "WORK_AREA_LIST_MAX_FILES", "工作区文件列表单次最多条目"),
     SystemKnob("work_area.usage_cache_seconds", "WORK_AREA_USAGE_CACHE_SECONDS", "工作区用量统计缓存（秒）"),
+    SystemKnob("host.max_instances", "HOST_MAX_INSTANCES", "整台宿主同时存活的 v2 实例数天花板（0=不封顶）"),
+    SystemKnob("host.ceiling_cpus", "HOST_CEILING_CPUS", "平台请求的单实例 CPU 核数天花板（0=不封顶）"),
+    SystemKnob("host.ceiling_memory_mb", "HOST_CEILING_MEMORY_MB", "平台请求的单实例内存天花板（MB，0=不封顶）"),
+    SystemKnob("host.ceiling_pids", "HOST_CEILING_PIDS", "平台请求的单实例进程数天花板（0=不封顶）"),
+    SystemKnob("host.ceiling_shm_mb", "HOST_CEILING_SHM_MB", "平台请求的单实例 /dev/shm 天花板（MB，0=不封顶）"),
+    SystemKnob("host.default_shm_mb", "HOST_DEFAULT_SHM_MB", "平台没给 shm_mb（或给 0）时实例 /dev/shm 的大小（MB，须大于 0）"),
 )
 SYSTEM_FIELDS: frozenset[str] = frozenset(k.field for k in SYSTEM_KNOBS)
-# 退役的 ENV：与系统键同名的旧覆盖口。启动期发现即告警并忽略（一个版本后删清单）。
-RETIRED_ENV_KEYS: frozenset[str] = SYSTEM_FIELDS
+
+
+@dataclass(frozen=True)
+class DeployItem:
+    """部署项声明（``.env``）：``key`` 即 Settings 字段名与环境变量名；类型与默认值取自 Settings。
+
+    ``category``：``host``（本机）、``network``（网络）、``storage``（对象存储连接）、``keys``（密钥）。
+    导出为 ``deploy/schema/hub-env.json``（``scripts/gen_deploy_schema.py``），部署工具按它渲染 ``.env``。
+    """
+
+    key: str
+    category: str
+    description: str
+    secret: bool = False
+
+
+# 部署项声明表：与 Settings 里系统键以外的字段一一对应（tests/unit/test_deploy_schema.py 守护）。
+DEPLOY_ITEMS: tuple[DeployItem, ...] = (
+    DeployItem("SANDBOX_HUB_HOST", "host", "监听地址；v2 要求只绑本机回环（并配置 SANDBOX_HUB_API_KEY），否则 /v2/capabilities 判不安全"),
+    DeployItem("SANDBOX_HUB_PORT", "host", "监听端口"),
+    DeployItem("CONTAINER_LABEL", "host", "受管容器标签：同机多个 Hub 实例按它区分各自的容器"),
+    DeployItem("WORK_AREA_ROOT", "host", "v2 宿主数据根（工作区、实例 inputs/context、blob 缓存、角色目录挂载点）；空 = 仓库下 var/sandboxhub。须在 shared 挂载传播的文件系统上"),
+    DeployItem("SANDBOX_NETWORK", "network", "联网态 Docker 网络：须是用户自定义 bridge 网络（Hub 启动时自动创建）；配成内置 bridge 则网络策略不可用"),
+    DeployItem("SANDBOX_NETWORK_ISOLATED", "network", "断网态网络（--internal，Hub 自动创建）：策略 deny 的实例热切到这里，只能到达网关"),
+    DeployItem("SANDBOX_GATEWAY_NAME", "network", "网关容器名 = 容器内访问 MinIO 与平台 API 的固定主机名（两张网都能解析）"),
+    DeployItem("SANDBOX_GATEWAY_FORWARDS", "network", "网关额外端口转发，逗号分隔 listen=宿主可达地址:port；后端 SANDBOX_PLATFORM_API_BASE 用的端口须在这里转发"),
+    DeployItem("SANDBOX_HTTP_PROXY", "network", "注入容器的 HTTP 代理；空 = 不注入。容器内 127.0.0.1 不是宿主，用 host.docker.internal"),
+    DeployItem("SANDBOX_DNS", "network", "容器自定义 DNS，逗号分隔；空 = Docker 默认"),
+    DeployItem("SANDBOX_KEEP_DNS", "network", "不配 SANDBOX_DNS 时也保留 Docker 注入的 resolv.conf（默认镜像会覆写为公共 DNS）"),
+    DeployItem("NETGUARD_HOST_ALLOW_PORTS", "network", "v2 隔离白名单：实例可直连的宿主端口，逗号分隔"),
+    DeployItem("NETGUARD_EGRESS_ALLOW_CIDRS", "network", "v2 隔离白名单：实例可访问的私网 CIDR，逗号分隔"),
+    DeployItem("MINIO_ENDPOINT", "storage", "对象存储地址 host:port（不含 scheme，写宿主可达地址），须与后端 MINIO_ENDPOINT 指向同一实例；空 = 不具备挂载能力"),
+    DeployItem("MINIO_ACCESS_KEY", "storage", "对象存储 access key（Hub 专用的最小权限 key）", secret=True),
+    DeployItem("MINIO_SECRET_KEY", "storage", "对象存储 secret key", secret=True),
+    DeployItem("MINIO_SECURE", "storage", "对象存储是否走 TLS"),
+    DeployItem("SANDBOX_HUB_API_KEY", "keys", "API 鉴权：非空时所有请求须带 X-API-Key 且匹配（/v1/health 豁免）；后端用同名 SANDBOX_HUB_API_KEY", secret=True),
+)
+# 挪到平台的产品限制（参数 P5a，SandboxHub#111）：改由后端随 acquire 下发（src/computer_policy.py）。
+MOVED_TO_PLATFORM_FIELDS: frozenset[str] = frozenset({
+    "WORK_AREA_MAX_PER_ROLE",
+    "WORK_AREA_MAX_PER_USER",
+    "WORK_AREA_JOB_MAX_LIFETIME",
+    "WORK_AREA_MAX_LIVE_JOBS",
+    "WORK_AREA_JOB_LEDGER_RETENTION",
+    "WORK_AREA_JOB_LOG_RETENTION",
+    "WORK_AREA_IDLE_RELEASE_SECONDS",
+    "WORK_AREA_SOFT_CAP_BYTES",
+})
+# 降为代码常量的旧系统键（createrole_com_api#1300）：值由镜像决定，改了只会连不上容器。
+DEMOTED_TO_CONSTANT_FIELDS: frozenset[str] = frozenset({"SANDBOX_API_PORT"})
+# 退役的 ENV：与系统键同名的旧覆盖口、挪到平台的旧键与降为常量的旧键。启动期发现即告警并忽略（一个版本
+# 后删清单）；不列进来的话，.env 里残留的同名项会被 pydantic-settings 当成未知字段，Hub 起不来。
+RETIRED_ENV_KEYS: frozenset[str] = (
+    SYSTEM_FIELDS | MOVED_TO_PLATFORM_FIELDS | DEMOTED_TO_CONSTANT_FIELDS
+)
+# 容器内沙盒 API 的端口：镜像 entrypoint 写死（Dockerfile ``EXPOSE 8000``），不是旋钮。
+SANDBOX_API_PORT = 8000  # const(protocol): 容器内沙盒 FastAPI 端口，与镜像 entrypoint 一致
 
 _MISSING = object()
 # Docker 内置网络：没有内嵌 DNS 按名解析，网络策略在这些网络上不可用。
@@ -124,12 +177,15 @@ def _dig(data: dict[str, Any], key: str) -> Any:
     return body[name]
 
 
-def _coerce(annotation: Any, raw: Any) -> Any:
-    """按字段类型把 yaml 标量收敛成字段值；不合法抛 ValueError。"""
+def _coerce(field: FieldInfo, raw: Any) -> Any:
+    """按字段类型（含 ``ge`` 等约束）把 yaml 标量收敛成字段值；不合法抛 ValueError。"""
+    annotation = field.annotation
     if annotation is str:
         if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
             raise ValueError(f"期望字符串，得到 {type(raw).__name__}")
         return str(raw)
+    if field.metadata:
+        annotation = Annotated[(annotation, *field.metadata)]
     try:
         return TypeAdapter(annotation).validate_python(raw)
     except ValidationError as exc:
@@ -161,7 +217,7 @@ class _SystemYamlSource(PydanticBaseSettingsSource):
             if raw is None:
                 continue  # null = 显式沿用代码默认
             try:
-                out[knob.field] = _coerce(fields[knob.field].annotation, raw)
+                out[knob.field] = _coerce(fields[knob.field], raw)
             except ValueError as exc:
                 logger.warning(
                     "system.yaml 键 {} 值 {!r} 非法（{}），用代码默认 {!r}", knob.key, raw, exc, default
@@ -181,13 +237,14 @@ class _WithoutSystemKeys(PydanticBaseSettingsSource):
 
     def __call__(self) -> dict[str, Any]:
         values = self.inner()
-        retired = sorted(k for k in values if k in RETIRED_ENV_KEYS)
+        # 已不是字段的旧键（挪到平台的）由 dotenv 按小写原样带出，按大写比对
+        retired = sorted(k for k in values if k.upper() in RETIRED_ENV_KEYS)
         if retired:
             logger.warning(
                 "以下环境变量已退役（系统键只认 config/system.yaml，不再有 env 覆盖口），值被忽略：{}",
-                ", ".join(retired),
+                ", ".join(k.upper() for k in retired),
             )
-        return {k: v for k, v in values.items() if k not in RETIRED_ENV_KEYS}
+        return {k: v for k, v in values.items() if k.upper() not in RETIRED_ENV_KEYS}
 
 
 class Settings(BaseSettings):
@@ -256,7 +313,6 @@ class Settings(BaseSettings):
     WARM_POOL_UBUNTU: int = 3
     WARM_POOL_CODE: int = 0
     POOL_MAINTAIN_INTERVAL: int = 30
-    SANDBOX_API_PORT: int = 8000
     SANDBOX_IDLE_TTL: int = 7200
     FILE_UPLOAD_MAX_BYTES: int = 0
     RECONCILE_INTERVAL: int = 60
@@ -273,24 +329,22 @@ class Settings(BaseSettings):
     MOUNT_READY_INTERVAL: float = 0.5
     GATEWAY_MINIO_FORWARD: bool = True
     WORK_AREA_ENABLED: bool = True
-    DOCKER_IMAGE_CODE_V2: str = "sandbox-code:2026.11.17-1"
-    DOCKER_IMAGE_UBUNTU_V2: str = "sandbox-ubuntu:2026.11.17-1"
+    DOCKER_IMAGE_CODE_V2: str = "sandbox-code:2026.12.04-1"
+    DOCKER_IMAGE_UBUNTU_V2: str = "sandbox-ubuntu:2026.12.04-1"
     DOCKER_IMAGE_FS: str = "sandbox-fs:2026.11.10-1"
-    WORK_AREA_MAX_PER_ROLE: int = 0
-    WORK_AREA_MAX_PER_USER: int = 0
-    WORK_AREA_JOB_MAX_LIFETIME: int = 21600
-    WORK_AREA_MAX_LIVE_JOBS: int = 64
     WORK_AREA_JOBS_WAIT_MAX: int = 60
-    WORK_AREA_JOB_LEDGER_RETENTION: int = 86400
-    WORK_AREA_JOB_LOG_RETENTION: int = 0
     WORK_AREA_IDLE_BACKSTOP_TTL: int = 86400
-    WORK_AREA_IDLE_RELEASE_SECONDS: int = 900
-    WORK_AREA_SOFT_CAP_BYTES: int = 10 * 1024**3
     WORK_AREA_SELFTEST_INTERVAL: int = 600
     INPUTS_CACHE_MAX_BYTES: int = 20 * 1024**3
     ROLE_MOUNT_UNMOUNT_GRACE: int = 60
     WORK_AREA_LIST_MAX_FILES: int = 5000
     WORK_AREA_USAGE_CACHE_SECONDS: int = 15
+    HOST_MAX_INSTANCES: int = Field(default=0, ge=0)
+    HOST_CEILING_CPUS: float = Field(default=0.0, ge=0)
+    HOST_CEILING_MEMORY_MB: int = Field(default=0, ge=0)
+    HOST_CEILING_PIDS: int = Field(default=0, ge=0)
+    HOST_CEILING_SHM_MB: int = Field(default=0, ge=0)
+    HOST_DEFAULT_SHM_MB: int = Field(default=2048, gt=0)
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
 

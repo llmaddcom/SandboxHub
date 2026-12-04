@@ -8,6 +8,7 @@ import pytest
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
+from src.computer_policy import ComputerLimits, JobLimits, Quota, Resources
 from src.config import settings
 from src.main import app
 from src.manager.fs_sidecar import FsOpError, ReadResult
@@ -97,7 +98,7 @@ async def test_acquire_maps_request_to_spec(client, service, with_key):
     spec = service.acquire.await_args.args[0]
     assert spec.work_area_id == "wa1" and spec.network_mode == "deny"
     assert spec.mounts[0].key and spec.inputs[0].sha256 == "a" * 64  # 统一小写
-    assert spec.limits == {"memory_mb": 2048, "cpus": 1.5, "pids": 512}
+    assert spec.limits == ComputerLimits(resources=Resources(memory_mb=2048, cpus=1.5, pids=512))
 
 
 async def test_acquire_without_inputs_means_unchanged(client, service, with_key):
@@ -105,6 +106,47 @@ async def test_acquire_without_inputs_means_unchanged(client, service, with_key)
         await client.post("/v2/work-areas/wa1/acquire", json={"user_id": "u1", "role_id": "r1"}, headers=HEADERS)
     spec = service.acquire.await_args.args[0]
     assert spec.inputs is None and spec.context is None
+    # 不认识电脑策略的后端不发：全 0 = 不限
+    assert spec.limits == ComputerLimits()
+
+
+async def test_acquire_maps_computer_policy_and_echoes_effective_limits(client, service, with_key):
+    """电脑策略（#111）：limits.shm_mb、jobs、quota 进 spec；响应带服务层给出的 effective_limits。"""
+    instance = _instance()
+    instance.effective_limits = {"schema_version": 1, "applied": "now"}
+    service.acquire.return_value = (instance, False)
+    body = {
+        "user_id": "u1", "role_id": "r1",
+        "limits": {"memory_mb": 512, "cpus": 0.5, "pids": 256, "shm_mb": 64},
+        "jobs": {"schema_version": 1, "max_lifetime_seconds": 5, "max_live": 3,
+                 "ledger_retention_seconds": 60, "log_retention_seconds": 30},
+        "quota": {"schema_version": 1, "max_per_role": 1, "max_per_user": 2},
+        "unknown_block": {"x": 1},  # 未知字段静默忽略（旧后端 / 新后端都安全）
+    }
+    async with client:
+        r = await client.post("/v2/work-areas/wa1/acquire", json=body, headers=HEADERS)
+    assert r.status_code == 200, r.text
+    assert r.json()["effective_limits"] == {"schema_version": 1, "applied": "now"}
+    spec = service.acquire.await_args.args[0]
+    assert spec.limits == ComputerLimits(
+        resources=Resources(memory_mb=512, cpus=0.5, pids=256, shm_mb=64),
+        jobs=JobLimits(max_lifetime_seconds=5, max_live=3, ledger_retention_seconds=60, log_retention_seconds=30),
+        quota=Quota(max_per_role=1, max_per_user=2),
+    )
+
+
+@pytest.mark.parametrize("body", [
+    {"limits": {"shm_mb": -1}},
+    {"jobs": {"max_live": -1}},
+    {"quota": {"max_per_user": -2}},
+])
+async def test_acquire_rejects_negative_computer_policy(client, service, with_key, body):
+    async with client:
+        r = await client.post(
+            "/v2/work-areas/wa1/acquire", json={"user_id": "u1", "role_id": "r1", **body}, headers=HEADERS
+        )
+    assert r.status_code == 422
+    service.acquire.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -231,6 +273,31 @@ async def test_proxy_round_trips_proc_requests_untagged(client, service, with_ke
     for reply in (posted, listed, deleted):
         assert reply["token"] == "tok" and reply["origin"] is None
     service.terminal_start.assert_not_called()
+
+
+@pytest.mark.parametrize("path", ["api/terminal/execute", "api/terminal/execute/stream"])
+async def test_proxy_passes_per_command_env_through_unchanged(client, service, with_key, path):
+    """终端的按命令 env（#117）随请求体原样到达容器；仍按终端任务打来源标。"""
+    service.get.return_value = _instance()
+    service.origin_header = MagicMock(return_value={"X-Sandbox-Job-Origin": '{"session_id":"s","turn_id":"t"}'})
+    container = FastAPI()
+
+    @container.post("/{path:path}")
+    async def echo(path: str, request: Request):
+        return {"body": await request.json(), "origin": request.headers.get("x-sandbox-job-origin")}
+
+    forwarder._client_pool["172.30.0.9"] = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=container), base_url="http://172.30.0.9:8000"
+    )
+    body = {"command": "cr_tools x", "wait": 5, "env": {"CR_SANDBOX_TOKEN": "tok-1", "CR_API_BASE": "http://api"}}
+    try:
+        async with client:
+            r = await client.post(f"/v2/sandboxes/sb_1/proxy/{path}", json=body, headers=HEADERS)
+    finally:
+        await forwarder.close_client("172.30.0.9")
+    assert r.status_code == 200
+    assert r.json() == {"body": body, "origin": '{"session_id":"s","turn_id":"t"}'}
+    service.terminal_start.assert_called_once()
 
 
 async def test_policy_apply_broadcasts_to_v2_instances(client, service, with_key):

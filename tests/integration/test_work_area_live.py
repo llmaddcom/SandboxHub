@@ -26,6 +26,7 @@ from dataclasses import replace
 import httpx
 import pytest
 
+from src.computer_policy import ComputerLimits, JobLimits
 from src.config import REPO_ROOT, settings
 
 pytestmark = pytest.mark.skipif(
@@ -34,7 +35,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 RAND = uuid.uuid4().hex[:6]
-IMAGE_CODE = os.environ.get("LIVE_IMAGE_CODE", "sandbox-code:2026.11.17-1")
+IMAGE_CODE = os.environ.get("LIVE_IMAGE_CODE", "sandbox-code:2026.12.04-1")
 IMAGE_FS = os.environ.get("LIVE_IMAGE_FS", "sandbox-fs:2026.11.10-1")
 GW_PORT = 18555
 # 测试里所有命令都受这个上限约束（平台对每个 job 生效），单条命令须远短于它
@@ -82,7 +83,6 @@ def live(monkeypatch):
         "MINIO_SECRET_KEY": os.environ["MINIO_SECRET_KEY"],
         "MINIO_SECURE": False,
         "WORK_AREA_ENABLED": True,
-        "WORK_AREA_JOB_MAX_LIFETIME": JOB_MAX,
         "WORK_AREA_SELFTEST_INTERVAL": 10**6,
         "ROLE_MOUNT_UNMOUNT_GRACE": 0,
         "DOCKER_IMAGE_CODE_V2": IMAGE_CODE,
@@ -173,6 +173,8 @@ async def test_work_area_isolation_end_to_end(live):
             mounts=[skills, notes],
             inputs=[InputFileSpec("docs/brief.txt", bucket, blob_key, sha, len(doc))],
             context={"README.md": "# 工作区说明\n"},
+            # 电脑策略随 acquire 下发（#111）：后台 job 最长存活 JOB_MAX 秒
+            limits=ComputerLimits(jobs=JobLimits(max_lifetime_seconds=JOB_MAX)),
             **kw,
         )
 
@@ -588,12 +590,12 @@ async def test_work_area_layout_v2_end_to_end(live):
         if os.environ.get("LIVE_EXPECT_V2_IMAGE") == "1":
             code, out = await _sh(a, "cat /etc/codex/managed_config.toml")
             assert '[projects."/workspace"]' in out, out
-            # 待办、技能、外接工具不再预装（#79）：改由平台投影 /opt/cr/tools/cr_tools.py。
+            # 待办、技能、外接工具不再预装（#79）：改由平台投影 /opt/cr/tools/cr_tools.py；memory 已退役（#46）。
             code, out = await _sh(
-                a, "command -v todo skills tools; command -v memory; python3 -c 'import sys; print(sys.version_info >= (3, 8))'"
+                a, "command -v todo skills tools memory; python3 -c 'import sys; print(sys.version_info >= (3, 8))'"
             )
-            assert "/usr/local/bin/memory" in out and "True" in out, out
-            assert "/usr/local/bin/todo" not in out and "/usr/local/bin/tools" not in out, out
+            assert "True" in out, out
+            assert all(f"/usr/local/bin/{c}" not in out for c in ("todo", "skills", "tools", "memory")), out
 
         # ── 7. Hub 重启：按布局标签收养 ─────────────────────────────────────────
         manager2 = ContainerManager()

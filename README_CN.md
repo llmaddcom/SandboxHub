@@ -251,11 +251,13 @@ curl -X POST http://localhost:8088/v1/sandboxes/sb_abc123/proxy/api/terminal/kil
 ```
 
 `status` 取值 `running | exited | killed`；`kill_reason` 为 `timeout`、`kill:<SIG>` 或 `restart`。
-多个 job 可并行。请求体 `session` 字段指定对话会话 → 容器内同名 tmux session（缺省 `default`），同会话的 job 共享 cwd / 导出环境并可用 `tmux send-keys / capture-pane / kill-window -t <job_id>` 互相交互，不同会话互不可见。活跃窗口上限为 `work_area.max_live_jobs`（默认 64，`0` = 不限）；提交前先清理已完成窗口，容量满时 `execute` 回 `409 {"detail": {"code": "job_limit_reached", "limit", "running", "message"}}`，已有任务继续运行。`GET /api/terminal/activity` 返回 `running_jobs`、`live_panes` 与 `marked_processes`（运行中的长驻进程计入 `running_jobs`，并单列 `running_procs`，见下文）。job 向后代继承不含敏感信息的内部标记，扫描 `/proc` 时可识别 `nohup`、后台 `&`、`setsid` 后仍存活的用户进程，不依赖父 shell 或已剪枝的 job 记录；标记不进入跨 job 的环境状态，zombie 不计数。仅三个计数均明确为零才允许闲置回收；进程不可读、字段缺失、探测失败或旧镜像不支持时保守保留。同一响应还带任务来源台账（供 v2 `GET /v2/work-areas/{id}/jobs`）：`jobs`（`job_id`、`session_id`、`turn_id`、`started_at`、`ended_at`，epoch 秒；另带 `exit_code`、`kill_reason`、`killed_by`、`detached`，结果随日志落盘为 `<job_id>.result`）与 `unattributed_live`（存活却无来源记录的 job）；窗口结束且不再有带标记的后代进程时记结束时间（约每秒追踪一次）。
+多个 job 可并行。请求体 `session` 字段指定对话会话 → 容器内同名 tmux session（缺省 `default`），同会话的 job 共享 cwd / 导出环境并可用 `tmux send-keys / capture-pane / kill-window -t <job_id>` 互相交互，不同会话互不可见。活跃窗口上限为电脑策略的 `jobs.max_live`（v2 随 acquire 下发，`0` = 不限，见下文「电脑策略与协议上限」）；提交前先清理已完成窗口，容量满时 `execute` 回 `409 {"detail": {"code": "job_limit_reached", "limit", "running", "message"}}`，已有任务继续运行。`GET /api/terminal/activity` 返回 `running_jobs`、`live_panes` 与 `marked_processes`（运行中的长驻进程计入 `running_jobs`，并单列 `running_procs`，见下文）。job 向后代继承不含敏感信息的内部标记，扫描 `/proc` 时可识别 `nohup`、后台 `&`、`setsid` 后仍存活的用户进程，不依赖父 shell 或已剪枝的 job 记录；标记不进入跨 job 的环境状态，zombie 不计数。仅三个计数均明确为零才允许闲置回收；进程不可读、字段缺失、探测失败或旧镜像不支持时保守保留。同一响应还带任务来源台账（供 v2 `GET /v2/work-areas/{id}/jobs`）：`jobs`（`job_id`、`session_id`、`turn_id`、`started_at`、`ended_at`，epoch 秒；另带 `exit_code`、`kill_reason`、`killed_by`、`detached`，结果随日志落盘为 `<job_id>.result`）与 `unattributed_live`（存活却无来源记录的 job）；窗口结束且不再有带标记的后代进程时记结束时间（约每秒追踪一次）。
 
 **后台任务（SandboxHub#90）**：调用方不再等的 job 称为 detached——`execute` 带 `"background": true`（立即返回；不带 `wait` 时按 `wait=0`，不走旧契约的阻塞），或对在跑的 job 调 `POST /api/terminal/detach {"job_id"}`（幂等，已结束的无操作）。detached 的 job 结束时**不回写**会话的 cwd / 导出环境（否则会盖掉之后前台命令留下的状态），前台跑完的照旧回写。`POST /api/terminal/input {"job_id", "text", "enter": true, "cursor"?}` 把 `text` 按字面输入到在跑 job 的终端（不解释按键名），`enter` 为真时再按回车，返回输入之后的增量输出；job 不存在回 404，已结束回 409。`kill` 可带 `by`（`model` | `user` | `platform`），记为 job 的 `killed_by`（先到先得）。job 响应都带 `exit_code`、`kill_reason`、`killed_by`、`ended_at`（epoch 秒，job 或其带标记的后代可能还在跑时为 `null`）与 `detached`。
 
-v2 的 `GET /v2/work-areas/{id}/jobs` 每条任务同样带这四个结果字段；实例停止或删除时仍未结束、也没有退出码与原因的任务记 `kill_reason: "instance_gone"`。响应带 `cursor`；`?wait=<秒>&since=<cursor>` 为长轮询：`since` 之后有任务结束即返回，否则等满 `wait`（上限 `work_area.jobs_wait_max`，默认 60，`0` = 不限），不带 `wait` 时立即返回。`GET /v2/capabilities` 以 `terminal_jobs: 2` 标识这一代契约，并在 `limits` 里上报生效值：`max_live_jobs`、`jobs_wait_max`、`job_ledger_retention`（已结束任务在清单里保留多久，默认 86400，`0` = 不清理）、`job_log_retention`（已结束任务的日志文件保留多久，默认 0 = 不清理）、`job_max_lifetime`。这些键都在 `config/system.yaml` 的 `work_area.*`。
+**按命令注入环境变量（SandboxHub#117）**：`execute` 与 `execute/stream` 收 `"env": {"名字": "值", …}`（字符串到字符串，省略或 `null` = 不注入；job 契约、旧形态、`background` 都认）。这些变量只在这条命令及其子进程里可见，命令转后台（`background` 或 `detach`）后照常有效，直到进程结束。它们不进会话：同会话的下一条命令看不到，保存的会话环境（`.env`）剔除这些名字（会话里已有的同名变量，如早先 `export` 的，本条命令以 `env` 为准，之后也从会话里去掉）。值不出现在命令行（`ps`）、`.sh` / `.envin` / `.origin` / `.result` 里，命令自己不打印就不进日志：容器 app 把它们写进 `/dev/shm/cr-job-env/` 下的一次性 `0600` 文件（内存，不是绑在工作区上的 `/tmp`）交给包装脚本，脚本读完即删、再跑命令。键须是合法变量名，且不是终端自管的变量（`PWD`、`OLDPWD`、`SHLVL`、`TMUX`、`TMUX_PANE`、`LINES`、`COLUMNS`、`_`、`CR_SANDBOX_JOB_ID`、`SANDBOX_API_TOKEN`、`__cr_*`），值不得含 NUL，否则回 `400`，报错只带键名、不带值。`GET /v2/capabilities` 以 `shell_env: 1` 标识这一代契约（与电脑端 hello 能力位同名同义）；旧镜像会静默忽略 `env`，只在 `shell_env >= 1` 时才发。Hub 转发时请求体原样透传。
+
+v2 的 `GET /v2/work-areas/{id}/jobs` 每条任务同样带这四个结果字段；实例停止或删除时仍未结束、也没有退出码与原因的任务记 `kill_reason: "instance_gone"`。响应带 `cursor`；`?wait=<秒>&since=<cursor>` 为长轮询：`since` 之后有任务结束即返回，否则等满 `wait`（上限 `work_area.jobs_wait_max`，默认 60，`0` = 不限，经 `protocol.jobs_feed.wait_max_seconds` 上报），不带 `wait` 时立即返回。`GET /v2/capabilities` 以 `terminal_jobs: 2` 标识这一代契约。任务存活上限、在跑数、清单与日志保留期由电脑策略的 `jobs` 块随 acquire 下发（默认全 0 = 不限）。
 
 `POST /api/file/view` 支持 `max_chars`（默认 16000）与 `column`（默认 0）。返回 `path`、`next_offset`、`next_column`、`truncated` 与 `total_lines`；后者仅读到文件末尾时可知，否则为 null。按返回位置继续，超长单行可能仍在同一 `next_offset`，须同时传回 `next_column`。读取在后台线程中逐片进行，不将整文件载入内存；页正文不再叠加固定截断，调用方也应保留该分页结果。旧客户端仍可从正文末尾取得准确续读参数。二进制文件（前 8 KiB 含 NUL 字节，或是 zip/OLE2/PDF 文件头）直接返回 400，`detail` 为 `查看文件失败: binary_file: <路径> 是二进制文件，不能按文本查看（codec can't decode）`，不再返回带行号的乱码。
 
@@ -290,7 +292,7 @@ curl -X POST http://localhost:8088/v1/sandboxes/sb_abc123/proxy/api/terminal/exe
 **proc** 运行（SandboxHub#52）。容器内应用直接持有它们的管道（不经 tmux / PTY，不清洗输出）：stdin
 可写（有背压）、可关闭，stdout 与 stderr **分开、逐字节原样**写入追加日志，按绝对字节偏移读取。
 proc 属于应用而不属于启动它的请求：调用方断线、长轮询被取消、后端重启都不影响它——按 `proc_id`
-（或按 `name` 查到）重新接上，从自己的游标续读即可。**没有存活上限**（不套用 `job_max_lifetime`），
+（或按 `name` 查到）重新接上，从自己的游标续读即可。**没有存活上限**（不套用 `jobs.max_lifetime_seconds`），
 由调用方回收。经 v2 时下面每个调用都走 `/v2/sandboxes/{id}/proxy/...` 并带 `X-API-Key`。
 
 ```bash
@@ -384,13 +386,13 @@ Ubuntu 容器对外暴露 40+ REST 接口和 30+ MCP 工具，主要分类：
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `SANDBOX_HUB_HOST` | `0.0.0.0` | 监听地址；私有化部署建议收紧为 `127.0.0.1` 或内网 IP |
+| `SANDBOX_HUB_HOST` | `127.0.0.1` | 监听地址；v2 要求只绑本机回环并配置 `SANDBOX_HUB_API_KEY`，否则 `/v2/capabilities` 判不安全 |
 | `SANDBOX_HUB_PORT` | `8088` | SandboxHub 服务端口 |
 | `CONTAINER_LABEL` | `sandboxhub.managed` | 受管容器标签（同机多实例隔离用） |
 | `SANDBOX_NETWORK` | `cr-sb-net` | 联网态容器所在 Docker 网络。须是用户自定义 bridge 网络（Hub 启动时幂等创建）；配成内置 `bridge/host/none` 则网络策略不可用（acquire 请求 deny 被 400 拒绝，联网态行为同旧版） |
 | `SANDBOX_NETWORK_ISOLATED` | `cr-sb-isolated` | 断网态网络（`--internal`，Hub 幂等创建）：策略 `deny` 的沙盒热切到这里，只能到达 `cr-host` |
 | `SANDBOX_GATEWAY_NAME` | `cr-host` | 网关容器名 = 容器内访问 MinIO / createrole API 的固定主机名，两张网都能按名解析 |
-| `SANDBOX_GATEWAY_FORWARDS` | （空）| 网关额外端口转发，逗号分隔 `listen=宿主可达地址:port`（`host.docker.internal` 即宿主）；MinIO 转发按 `MINIO_ENDPOINT` 自动加入。createrole 的 `SANDBOX_MARKET_CLI_API_BASE=http://cr-host:8012` 时这里须转发 `8012` |
+| `SANDBOX_GATEWAY_FORWARDS` | （空）| 网关额外端口转发，逗号分隔 `listen=宿主可达地址:port`（`host.docker.internal` 即宿主）；MinIO 转发按 `MINIO_ENDPOINT` 自动加入。createrole 的 `SANDBOX_PLATFORM_API_BASE=http://cr-host:8012` 时这里须转发 `8012` |
 | `SANDBOX_HTTP_PROXY` | （空）| 注入 ubuntu 容器的出网代理；宿主代理须写容器可达地址（`host.docker.internal`） |
 | `SANDBOX_DNS` | （空）| 容器自定义 DNS（逗号分隔，经 `docker --dns` 注入）；非空时同时注入 `SANDBOX_KEEP_DNS=1`，使 ubuntu 镜像 entrypoint 不覆写 `resolv.conf` |
 | `SANDBOX_KEEP_DNS` | `false` | `true`=始终注入 `SANDBOX_KEEP_DNS=1`，容器保留 Docker 注入的 `resolv.conf`（宿主 `daemon.json`/`--dns`）。需重建镜像后生效 |
@@ -399,6 +401,9 @@ Ubuntu 容器对外暴露 40+ REST 接口和 30+ MCP 工具，主要分类：
 | `MINIO_SECURE` | `false` | `true`=https 访问 MinIO |
 | `SANDBOX_HUB_API_KEY` | （空）| 可选鉴权：非空时所有请求须带匹配的 `X-API-Key` 头，否则 401；`/v1/health` 豁免。空=不鉴权 |
 
+这些项在 `src/config.py` 的 `DEPLOY_ITEMS` 声明一处；`python scripts/gen_deploy_schema.py` 导出部署项清单
+`deploy/schema/hub-env.json`（与 createrole 的 `deploy/schema/api-env.json` 同一形状），部署工具按它渲染 `.env`。
+
 ### `config/system.yaml`：系统调优（进 git，改动走 PR）
 
 | 键 | 默认值 | 说明 |
@@ -406,12 +411,11 @@ Ubuntu 容器对外暴露 40+ REST 接口和 30+ MCP 工具，主要分类：
 | `image.ubuntu` / `image.code` | `sandbox-ubuntu:latest` / `sandbox-code:latest` | 两种 profile 的镜像名 |
 | `warm_pool.ubuntu` / `warm_pool.code` | `3` / `0`（本仓线上 ubuntu=1） | 预热容器数，0=不预热 |
 | `warm_pool.maintain_interval` | `30` | 预热池补齐检查间隔（秒） |
-| `sandbox.api_port` | `8000` | 容器内 FastAPI 端口，与镜像 entrypoint 一致 |
 | `sandbox.idle_ttl` | `7200` | 无请求且确认无运行任务时的闲置回收阈值（秒），0=关闭 |
 | `sandbox.file_upload_max_bytes` | `0` | 容器上传单文件业务上限（字节），0=不限；新建容器生效 |
 | `reconcile.interval` | `60` | 周期对账间隔（秒） |
 | `reconcile.orphan_grace_seconds` | `300` | 孤儿容器创建宽限（秒） |
-| `proxy.read_timeout` / `proxy.connect_timeout` | `330` / `10` | 代理转发超时（秒）；读超时须大于终端单次请求最长时长（旧契约 `timeout` 上限 300s；job 契约 `wait` 上限 120s） |
+| `proxy.read_timeout` / `proxy.connect_timeout` | `330` / `10` | 代理转发超时（秒）；读超时须大于容器单次请求最长时长（`protocol.terminal.timeout_max_seconds`，300）+ 10 秒，不满足 Hub 拒绝启动 |
 | `workspace.mount_enabled` | `true` | 工作区挂载总开关 |
 | `workspace.rclone_vfs_cache_mode` | `full` | rclone VFS 缓存模式；`full` 避免写回窗口内 rename-over 报 EIO（issue #9） |
 | `workspace.rclone_vfs_cache_max_size` | `2G` | VFS 本地缓存清理目标，不是单文件/云盘上限；打开或待回写文件可超过 |
@@ -422,9 +426,20 @@ Ubuntu 容器对外暴露 40+ REST 接口和 30+ MCP 工具，主要分类：
 系统键声明在 `src/config.py` 的 `SYSTEM_KNOBS`，`tests/unit/test_system_config.py` 对账 yaml 不缺不多。
 机器差异（GPU 机 vs 开发机的镜像名 / 预热数）走分支或 PR，不走现场 env。
 
-容量口径：Hub 创建容器时没有设置 `mem_limit`、CPU、PID 或 `storage_opt` 硬配额；`shm_size=2g` 仅指定 `/dev/shm`，不限制工作盘大小。`rclone_vfs_cache_max_size=2G` 保留为缓存清理目标，打开及待回写文件不可安全驱逐，实际占用可暂时超出该值，详见 [rclone VFS 文档](https://rclone.org/commands/rclone_mount/#vfs-file-caching)。角色云盘的业务配额由上游管理，物理容量由 Docker 数据盘、multipart 暂存盘与 MinIO 决定。看到 ENOSPC/EDQUOT 时应定位对应存储或扩容，而不是把缓存设成无限。
+容量口径：v1 容器没有设置 `mem_limit`、CPU、PID 或 `storage_opt` 硬配额，`shm_size=2g` 仅指定 `/dev/shm`；v2 实例的内存、CPU、PID 与 `/dev/shm` 由平台随 acquire 下发（见下文），都不限制工作盘大小。`rclone_vfs_cache_max_size=2G` 保留为缓存清理目标，打开及待回写文件不可安全驱逐，实际占用可暂时超出该值，详见 [rclone VFS 文档](https://rclone.org/commands/rclone_mount/#vfs-file-caching)。角色云盘的业务配额由上游管理，物理容量由 Docker 数据盘、multipart 暂存盘与 MinIO 决定。看到 ENOSPC/EDQUOT 时应定位对应存储或扩容，而不是把缓存设成无限。
 
 升级须同时更新 Hub 与容器镜像（app 版本 `2026.09.30-1`），新建容器才能获得分页、上传及活性接口；仅更新 Hub 时，旧镜像因活性未知会跳过闲置回收。既有后台任务不会通过本次代码修改迁移到新容器，升级时应让任务自然结束后再更换；本仓测试不执行生产容器回收。
+
+### 电脑策略与协议上限（v2，SandboxHub#111）
+
+产品限制归平台：后端每次 `POST /v2/work-areas/{id}/acquire` 带一份电脑策略，Hub 照做并在响应里回显 `effective_limits`。全部默认 0 = 不限，不认识这些字段的旧后端不发，就是全 0。
+
+- 请求：`limits`（平铺：`memory_mb`、`cpus`、`pids`、`shm_mb`，shm 为 0 取 `host.default_shm_mb`）、`jobs`（`max_lifetime_seconds`、`max_live`、`ledger_retention_seconds`、`log_retention_seconds`）、`quota`（`max_per_role`、`max_per_user`，占名额时原子执行，超限 409 `role_limit` / `user_limit`）。
+- 回显：`effective_limits = {schema_version, limits, jobs, quota, applied, reasons}`。值在建实例时定下：复用时值相同直接用（`applied=now`）；值不同且空闲就重建（`policy_changed`，工作区与 `/tmp` 保留）；正忙就保留旧实例、回显它实际在用的值，`applied=next_instance`。Hub 重启后从 HostConfig 与任务 env 读回实际值。
+- 宿主天花板（`config/system.yaml` 的 `host.*`，0 = 不封顶）：`max_instances`（整台宿主的实例数，满了 409 `host_limit`）、`ceiling_cpus` / `ceiling_memory_mb` / `ceiling_pids` / `ceiling_shm_mb`、`default_shm_mb`（2048，须大于 0）。请求 0 取天花板，天花板 0 取请求，都不为 0 取较小值，截断写进 `reasons`。最后再按宿主实际能力（Docker 报的核数与内存、内核 `pid_max`，`/dev/shm` 计入内存）截断并写明（如「cpus 64 超过宿主核数 32，已按宿主核数截断」），不让 acquire 失败：一个配错的值不能让所有用户都申请不到电脑。
+- 工作区软上限与空闲回收归平台；`/usage` 只报用量。
+- 容器时区：v2 acquire 的 `env` 在新建实例的容器时注入，复用实例时忽略。createrole 以 `{"TZ": "<IANA 名>"}` 下发用户时区；镜像里写死的 `TZ=Asia/Shanghai` 只在没下发 `TZ` 时生效。
+- `GET /v2/capabilities` 上报 `computer_policy: 1` 与 `protocol`（终端等待 120 秒、超时 300 秒、输出首尾各 25600 字节，procs 读取等待与字节上限，`/jobs` 长轮询上限，view 页长 256..1000000，context 64 个文件 / 单个 1 MiB，workspace 文件 1 MiB，文件列表上限、指纹批量 128、self 排除 16）。声明在 `src/protocol.py`，容器侧的值由 `tests/unit/test_protocol.py` 与 `images/ubuntu/app` 逐项对比。等待类超出会被截断，其余超出即拒绝。旧后端仍可读 `limits` 兼容块（不下发时的实际值，全 0）。
 
 ---
 
@@ -466,13 +481,13 @@ SandboxHub **没有**运行时覆盖这些源的配置旋钮。客户内网有�
 Docker ≥ 28 连宿主自身也不可达（本仓在 Docker 29.2.1 实测：容器到宿主网关端口、局域网、
 公网、DNS 全部失败；宿主到容器、容器到同网容器正常）。此时容器只能到达同样接在两张网上的
 网关容器 `cr-host`（`images/gateway`，alpine + socat），它只转发两类平台通道到宿主：MinIO
-（去 FUSE 后删除）与 createrole API（memory CLI 与 `/opt/cr/tools/cr_tools.py` 回连）。
+（去 FUSE 后删除）与 createrole API（`/opt/cr/tools/cr_tools.py` 回连）。
 
 部署要点：
 - `SANDBOX_NETWORK` 须是用户自定义网络（默认 `cr-sb-net`，Hub 自动创建）；旧 `.env` 里的
   `SANDBOX_NETWORK=bridge` 要删掉或改掉，否则策略 deny 被 400 拒绝。
 - `MINIO_ENDPOINT` 改写宿主可达地址（`host.docker.internal:9000`），容器内统一经 `cr-host:9000`。
-- createrole 的 `SANDBOX_MARKET_CLI_API_BASE` 改 `http://cr-host:<API 端口>`，并在
+- createrole 的 `SANDBOX_PLATFORM_API_BASE` 改 `http://cr-host:<API 端口>`，并在
   `SANDBOX_GATEWAY_FORWARDS` 转发该端口。
 - 网关镜像随其它镜像一起构建 / `docker save` 导入：`scripts/build-images.sh gateway`。
 - 兜底（可选，Docker < 28 或不信任 Docker 版本时）：宿主防火墙对隔离网段的新入站连接一律

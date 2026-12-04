@@ -265,7 +265,26 @@ recorded as the job's `killed_by` (first writer wins). Every job payload carries
 `kill_reason`, `killed_by`, `ended_at` (epoch seconds, `null` while the job or a marked
 descendant may still run) and `detached`.
 
-The server keeps at most `work_area.max_live_jobs` live windows (default 64, `0` = unlimited).
+**Per-command environment (SandboxHub#117).** `execute` and `execute/stream` accept
+`"env": {"NAME": "value", …}` (string to string; omitted or `null` = none; job contract, legacy
+form and `background` alike). The variables exist only for this command and its child processes, and stay
+valid after the job is detached or submitted with `background` until those processes exit. They do
+not reach the session: the next command in the same session cannot see them, and the saved session
+environment (`.env`) leaves those names out (a session variable of the same name, e.g. one exported
+earlier, is overridden for this command and dropped from the session). Values
+never appear on a command line (`ps`), in `.sh` / `.envin` / `.origin` / `.result`, or in the log
+unless the command prints them: the container app hands them to the job's wrapper through a
+one-off `0600` file in `/dev/shm/cr-job-env/` (memory, not the work-area-backed `/tmp`), which the
+wrapper deletes before the command starts. Keys must be valid variable names and not ones the
+terminal manages itself (`PWD`, `OLDPWD`, `SHLVL`, `TMUX`, `TMUX_PANE`, `LINES`, `COLUMNS`, `_`,
+`CR_SANDBOX_JOB_ID`, `SANDBOX_API_TOKEN`, `__cr_*`); values must not contain NUL. Otherwise the
+request gets `400` naming the key, never the value. `GET /v2/capabilities` reports `shell_env: 1`
+for this contract generation (same name and meaning as the computer client's hello capability);
+older images silently ignore `env`, so send it only when `shell_env >= 1`. The Hub forwards the
+request body unchanged.
+
+The server keeps at most `jobs.max_live` live windows (computer policy sent with each v2 acquire,
+see *Computer policy* below; `0` = unlimited).
 Exited windows are reaped before the check; when full, `execute` returns
 `409 {"detail": {"code": "job_limit_reached", "limit": 64, "running": 64, "message": "…"}}`
 and existing jobs keep running. `GET /api/terminal/activity` reports `running_jobs`,
@@ -281,8 +300,8 @@ The same response carries the job-origin ledger used by v2 `GET /v2/work-areas/{
 `exit_code`, `kill_reason`, `killed_by`, `detached`) and
 `unattributed_live` (live marked jobs without an origin record). Results are persisted next to
 the log (`<job_id>.result`), so they survive the in-memory record. Ledger entries are kept for
-`work_area.job_ledger_retention` seconds after the job ends, log files for
-`work_area.job_log_retention` (both `0` = never removed). A job ends once its
+`jobs.ledger_retention_seconds` after the job ends, log files for
+`jobs.log_retention_seconds` (both `0` = never removed). A job ends once its
 window has exited and no marked descendant remains (tracked about once per second).
 
 `POST /api/file/view` accepts `max_chars` (default 16000) and `column` (default 0),
@@ -332,7 +351,7 @@ Programs driven over stdio — the platform's execution engines (pi `--mode rpc`
 stderr are recorded **separately and byte-exact** to append-only logs addressed by absolute byte
 offsets. A proc belongs to the app, not to the request that started it: client disconnects,
 cancelled long-polls and backend restarts do not touch it — reattach by `proc_id` (or find it by
-`name`) and resume reading from your cursors. There is **no lifetime cap** (`job_max_lifetime` does
+`name`) and resume reading from your cursors. There is **no lifetime cap** (`jobs.max_lifetime_seconds` does
 not apply); the caller removes it. Through v2, every call below goes to
 `/v2/sandboxes/{id}/proxy/...` with `X-API-Key`.
 
@@ -428,13 +447,13 @@ Full API docs available at `http://localhost:8000/docs` inside a running contain
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SANDBOX_HUB_HOST` | `0.0.0.0` | Listen address; tighten to `127.0.0.1` or an intranet IP for private deployments |
+| `SANDBOX_HUB_HOST` | `127.0.0.1` | Listen address; v2 requires loopback plus `SANDBOX_HUB_API_KEY`, otherwise `/v2/capabilities` reports it as unsafe |
 | `SANDBOX_HUB_PORT` | `8088` | SandboxHub service port |
 | `CONTAINER_LABEL` | `sandboxhub.managed` | Label on managed containers (isolates multiple instances on one host) |
 | `SANDBOX_NETWORK` | `cr-sb-net` | Docker network for *online* containers. Must be a user-defined bridge network (SandboxHub creates it idempotently); with the built-in `bridge/host/none` the network policy is unavailable (an acquire asking for `deny` gets 400; `allow` behaves as before) |
 | `SANDBOX_NETWORK_ISOLATED` | `cr-sb-isolated` | *Offline* network (`--internal`, created by SandboxHub): sandboxes with policy `deny` are hot-switched here and can only reach `cr-host` |
 | `SANDBOX_GATEWAY_NAME` | `cr-host` | Gateway container name = the fixed hostname containers use for MinIO / the createrole API; resolvable on both networks |
-| `SANDBOX_GATEWAY_FORWARDS` | _(empty)_ | Extra gateway port forwards, comma-separated `listen=host-reachable-address:port` (`host.docker.internal` = the host); the MinIO forward is added automatically from `MINIO_ENDPOINT`. Forward `8012` here when createrole uses `SANDBOX_MARKET_CLI_API_BASE=http://cr-host:8012` |
+| `SANDBOX_GATEWAY_FORWARDS` | _(empty)_ | Extra gateway port forwards, comma-separated `listen=host-reachable-address:port` (`host.docker.internal` = the host); the MinIO forward is added automatically from `MINIO_ENDPOINT`. Forward `8012` here when createrole uses `SANDBOX_PLATFORM_API_BASE=http://cr-host:8012` |
 | `SANDBOX_HTTP_PROXY` | _(empty)_ | Egress proxy injected into ubuntu containers; a host proxy must use a container-reachable address (`host.docker.internal`) |
 | `SANDBOX_DNS` | _(empty)_ | Custom container DNS (comma-separated, injected via `docker --dns`); when set, `SANDBOX_KEEP_DNS=1` is also injected so the ubuntu entrypoint does not overwrite `resolv.conf` |
 | `SANDBOX_KEEP_DNS` | `false` | `true` = always inject `SANDBOX_KEEP_DNS=1` so containers keep the Docker-injected `resolv.conf` (host `daemon.json` / `--dns`). Needs a rebuilt image |
@@ -443,6 +462,10 @@ Full API docs available at `http://localhost:8000/docs` inside a running contain
 | `MINIO_SECURE` | `false` | `true` = use https for MinIO |
 | `SANDBOX_HUB_API_KEY` | _(empty)_ | Optional auth: when set, every request must carry a matching `X-API-Key` header (401 otherwise); `/v1/health` is exempt |
 
+These items are declared once in `DEPLOY_ITEMS` (`src/config.py`); `python scripts/gen_deploy_schema.py`
+exports them to `deploy/schema/hub-env.json` (same shape as createrole's `deploy/schema/api-env.json`)
+for deployment tools that render `.env`.
+
 ### `config/system.yaml`: system tuning (in git, changed via PR)
 
 | Key | Default | Description |
@@ -450,12 +473,11 @@ Full API docs available at `http://localhost:8000/docs` inside a running contain
 | `image.ubuntu` / `image.code` | `sandbox-ubuntu:latest` / `sandbox-code:latest` | Image name per profile |
 | `warm_pool.ubuntu` / `warm_pool.code` | `3` / `0` (this repo's live box: ubuntu=1) | Pre-warmed containers, 0 = cold start on acquire |
 | `warm_pool.maintain_interval` | `30` | Seconds between pool replenishment checks |
-| `sandbox.api_port` | `8000` | FastAPI port inside the container; matches the image entrypoint |
 | `sandbox.idle_ttl` | `7200` | Reclaim only after request inactivity and confirmed absence of running jobs (seconds), 0 = off |
 | `sandbox.file_upload_max_bytes` | `0` | Container file upload size cap in bytes, 0 = unlimited; applies to newly created containers |
 | `reconcile.interval` | `60` | Reconciler period (seconds) |
 | `reconcile.orphan_grace_seconds` | `300` | Grace period before an unregistered running container is destroyed |
-| `proxy.read_timeout` / `proxy.connect_timeout` | `330` / `10` | Proxy timeouts (seconds); read timeout must exceed the longest single terminal request (legacy `timeout` cap 300s; job-contract `wait` cap 120s) |
+| `proxy.read_timeout` / `proxy.connect_timeout` | `330` / `10` | Proxy timeouts (seconds); the read timeout must exceed the longest single container request (`protocol.terminal.timeout_max_seconds`, 300) plus 10 s, otherwise the Hub refuses to start |
 | `workspace.mount_enabled` | `true` | Master switch for the MinIO workspace mount |
 | `workspace.rclone_vfs_cache_mode` | `full` | rclone VFS cache mode; `full` avoids EIO on rename-over inside the write-back window (issue #9) |
 | `workspace.rclone_vfs_cache_max_size` | `2G` | Local VFS cache eviction target, not a file/workspace quota; open or pending files can exceed it |
@@ -515,9 +537,9 @@ is reachable (verified on Docker 29.2.1: container → host gateway port / LAN /
 host → container and container → container on the same network work). The container can then only
 reach the gateway container `cr-host` (`images/gateway`, alpine + socat), attached to both networks,
 which forwards exactly two platform channels to the host: MinIO (dropped once FUSE goes away) and the
-createrole API (the memory CLI and `/opt/cr/tools/cr_tools.py`). Deployment: `SANDBOX_NETWORK` must be a user-defined network
+createrole API (`/opt/cr/tools/cr_tools.py`). Deployment: `SANDBOX_NETWORK` must be a user-defined network
 (default `cr-sb-net`; delete any old `SANDBOX_NETWORK=bridge` from `.env`), `MINIO_ENDPOINT` becomes a
-host-reachable address, createrole's `SANDBOX_MARKET_CLI_API_BASE` becomes `http://cr-host:<port>` with
+host-reachable address, createrole's `SANDBOX_PLATFORM_API_BASE` becomes `http://cr-host:<port>` with
 that port listed in `SANDBOX_GATEWAY_FORWARDS`, and the gateway image is built / imported with the
 others (`scripts/build-images.sh gateway`). Optional belt-and-braces for Docker < 28: a host firewall rule
 dropping new inbound connections from the isolated subnet. Acceptance inside a `deny` container: LAN /
@@ -597,10 +619,10 @@ SandboxHub/
 # Test dependencies (includes pytest-xdist)
 pip install -e ".[dev]"
 
-# Full run (~12 s): orchestrator tests/ (unit + integration, ~4 s serial, faster than -n), then
-# the sandbox app (real tmux and subprocesses, mostly waiting; -n auto ~7 s instead of ~48 s).
-# The temporary WORK_AREA_ROOT keeps tests off the work area configured in .env
-WORK_AREA_ROOT=$(mktemp -d) python -m pytest -q && PYTHONPATH=images/ubuntu python -m pytest -q images/ubuntu/tests -n auto
+# Full run before a PR (~15 s): syncs the working tree into a snapshot outside the repo, then runs
+# orchestrator tests/ (unit + integration, serial, faster than -n) and the sandbox app (real tmux and
+# subprocesses, -n auto) in parallel, with a temporary WORK_AREA_ROOT and no .env. See --help.
+scripts/ci.sh
 
 # Build image for a specific architecture
 docker build --platform linux/amd64 -t sandbox-ubuntu:latest images/ubuntu/
@@ -611,7 +633,7 @@ docker run -d --name sandbox --shm-size=2g \
   sandbox-ubuntu:latest
 ```
 
-- While developing, run only the tests that cover your change, e.g. `python -m pytest -q tests/unit/test_warm_pool.py` or `PYTHONPATH=images/ubuntu python -m pytest -q images/ubuntu/tests/test_procs.py`. Run the full line before opening a PR.
+- While developing, run only the tests that cover your change, e.g. `python -m pytest -q tests/unit/test_warm_pool.py` or `PYTHONPATH=images/ubuntu python -m pytest -q images/ubuntu/tests/test_procs.py`. Run `scripts/ci.sh` before opening a PR.
 - The two suites stay separate invocations: both directories are packages named `tests`, so one pytest run cannot collect them together.
 - `addopts` in `pyproject.toml` sets `--dist worksteal --maxprocesses 32`. It only applies with `-n`; the cap keeps timing-sensitive tests from starving on many-core hosts.
 - `tests/conftest.py` fails any Hub test that runs longer than 30 s instead of letting it hang the run. The live acceptance tests in `tests/integration/test_work_area_live.py` (v1 and layout v2) stay skipped unless `SANDBOXHUB_LIVE=1` and are exempt from the 30 s limit (see Work-area v2).
@@ -681,6 +703,10 @@ to `SANDBOX_HIDDEN_ROOTS` (the file API refuses writes there like under `/self/.
 reports the full rule list as the `exclude` of `self` in the effective report. A different
 list means a different mount, so the instance is rebuilt like any other mount change.
 
+`env` on a v2 acquire is injected when the instance's container is created and ignored when an
+instance is reused. createrole sends the user's time zone as `{"TZ": "<IANA name>"}` this way; the
+images' baked-in `TZ=Asia/Shanghai` only applies when no `TZ` is sent.
+
 v2 accepts only the role mounts `self` (prefix exactly the role root) and `diary` (read-only);
 `cwd` may be omitted and must otherwise equal the layout's cwd. `workspace_files` accepts only
 `AGENTS.md` (≤ 1 MiB) and replaces the set as a whole: a name left out becomes empty. An
@@ -731,8 +757,8 @@ acquire fails or is cancelled, references acquired by that operation are release
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /v2/capabilities?refresh=true` | Refresh isolation checks and return limits, ready image types, and per-type `procs` / `engines` |
-| `POST /v2/work-areas/{id}/acquire` | Allocate/reuse an instance; optional inputs and context replace views |
+| `GET /v2/capabilities?refresh=true` | Refresh isolation checks and return ready image types, per-type `procs` / `engines`, `shell_env`, `computer_policy` and `protocol` |
+| `POST /v2/work-areas/{id}/acquire` | Allocate/reuse an instance; optional inputs and context replace views; computer policy in `limits` / `jobs` / `quota`, echoed as `effective_limits` |
 | `GET /v2/sandboxes` | Registered instances with owner/work/session/turn metadata |
 | `PUT /v2/sandboxes/{id}/inputs` | Update live inputs in place; removed grants disappear immediately |
 | `PUT /v2/sandboxes/{id}/context` | Update generated instructions (`files`) and, on v2, the read-only `/workspace` files (`workspace_files`) |
@@ -741,7 +767,7 @@ acquire fails or is cancelled, references acquired by that operation are release
 | `POST /v2/sandboxes/{id}/release` | Remove a running or quiesced instance, preserving the work area |
 | `/v2/sandboxes/{id}/proxy/{path}` | Forward tool requests with the instance's API token |
 | `POST /v2/sandboxes/policy/apply` | Broadcast effective network policy to registered v2 instances |
-| `GET /v2/work-areas/{id}/usage` | Usage plus soft cap and `over_soft_cap` |
+| `GET /v2/work-areas/{id}/usage` | Usage (`bytes`, `files`); the soft cap is enforced by the platform |
 | `GET /v2/work-areas/{id}/files?root=deliverables` | `root` is `work`, `deliverables` or `tmp`. Bounded listing, reporting truncated or skipped entries; `observed_at` is the Hub clock taken before listing |
 | `GET /v2/work-areas/{id}/jobs` | Origin `(session_id, turn_id)` and start/end time of terminal jobs; `known=false` when completeness cannot be guaranteed |
 | `GET /v2/work-areas/{id}/files/content?root=deliverables&path=...` | Host snapshot, refusing symlinks and path escape |
@@ -786,11 +812,10 @@ window. A job still open when its instance is stopped or removed gets
 **Long-poll:** `?wait=<seconds>&since=<cursor>` returns as soon as any job has ended after
 `since` (pass the previous response's `cursor`; without `since` the baseline is the start of
 this call), otherwise after `wait` seconds, capped by `work_area.jobs_wait_max` (default 60,
-`0` = uncapped). A `since` ahead of the current cursor (the work area was deleted and
-recreated) returns immediately. Without `wait` the call returns at once, as before.
-`GET /v2/capabilities` reports `terminal_jobs: 2` for this contract generation and the
-effective limits under `limits` (`max_live_jobs`, `jobs_wait_max`, `job_ledger_retention`,
-`job_log_retention`, `job_max_lifetime`).
+`0` = uncapped; reported as `protocol.jobs_feed.wait_max_seconds`). A `since` ahead of the current
+cursor (the work area was deleted and recreated) returns immediately. Without `wait` the call
+returns at once, as before. `GET /v2/capabilities` reports `terminal_jobs: 2` for this contract
+generation.
 
 All times are ISO-8601 UTC with `Z` on the host clock (containers share the host
 kernel's real-time clock). `ended_at` is an upper bound; `null` means still running.
@@ -798,8 +823,9 @@ Jobs still open when their instance is stopped or removed end at that moment.
 `known=false` when the live instance cannot be probed or runs an image without the
 ledger, a live job has no origin, an instance vanished after terminal starts that were
 never observed, or the ledger file is unreadable; the last three keep the ledger
-unknown until they age past `job_ledger_retention`. Ended records are
-removed after the same period (`0` = kept forever). A missing work area returns
+unknown until they age past the work area's `jobs.ledger_retention_seconds` (the value its
+latest instance runs with, stored in the ledger file). Ended records are removed after the same
+period (`0` or never set = kept forever). A missing work area returns
 `404 {"detail": {"reason": "work_area_not_found", ...}}`.
 
 **Execution engines (SandboxHub#52).** Engine processes run through the proxy as
@@ -822,25 +848,10 @@ instance's API traffic flowing, so `idle_backstop_ttl` only removes it once the 
 been gone that long. v1 warm containers delete leftover procs during their reset before
 returning to the pool. Engines reach the platform (model-gateway proxy, platform MCP) at the
 same address the sandbox CLIs use, the gateway host alias and forwarded port in
-`SANDBOX_MARKET_CLI_API_BASE` (e.g. `http://cr-host:8013`): the v2 gateway is attached to both
+`SANDBOX_PLATFORM_API_BASE` (e.g. `http://cr-host:8013`): the v2 gateway is attached to both
 v2 networks under the `SANDBOX_GATEWAY_NAME` alias and forwards `SANDBOX_GATEWAY_FORWARDS`,
 and netguard admits instance → gateway and gateway → host on both, so isolated (`deny`)
 instances keep that path and no extra egress rule is needed.
-
-Resource settings belong to `config/system.yaml`, under `work_area`:
-
-| Key | Default | Behavior |
-| --- | --- | --- |
-| `max_per_role` | 0 | Concurrent instances per digital person; over the cap acquire returns 409 with the holders (`0` = unlimited) |
-| `max_per_user` | 0 | Concurrent instances per owner (`0` = unlimited) |
-| `idle_release_seconds` | 900 | Platform idle reclaim threshold, advertised in capabilities |
-| `soft_cap_bytes` | 10737418240 | 10 GiB; platform checks before file writes, not a hard filesystem quota |
-| `job_max_lifetime` | 21600 | Kill a background terminal job after 6 hours, `kill_reason=max_lifetime` (procs are not capped) |
-| `max_live_jobs` | 64 | Live terminal jobs per instance; new jobs are refused with `job_limit_reached` when full (`0` = unlimited) |
-| `jobs_wait_max` | 60 | Cap of one `GET /v2/work-areas/{id}/jobs` long-poll in seconds (`0` = uncapped) |
-| `job_ledger_retention` | 86400 | Seconds an ended job stays in the job ledger (`0` = never removed) |
-| `job_log_retention` | 0 | Seconds an ended job's log file stays in the instance (`0` = never removed) |
-| `idle_backstop_ttl` | 86400 | Hub backstop for instances without API traffic; work areas remain |
 
 Both v2 networks deny peer access and unapproved host ports. v2 gateway forwarding
 always excludes MinIO, including explicit manual forwards to its endpoint/port.
@@ -854,3 +865,79 @@ Build with version tags (`NO_LATEST=1 bash scripts/build-images.sh all`). Real
 isolation tests use temporary networks, sidecar, gateway and a dedicated test bucket:
 `SANDBOXHUB_LIVE=1 python -m pytest tests/integration/test_work_area_live.py` with
 MinIO credentials supplied by the environment. They do not restart existing Hubs.
+
+### Computer policy (SandboxHub#111)
+
+Product limits are the platform's: the backend sends them with every acquire, the Hub enforces
+them and echoes what is in effect. Everything defaults to `0` = unlimited, which is also what a
+backend that does not know these fields gets.
+
+```jsonc
+// POST /v2/work-areas/{id}/acquire (besides the existing fields)
+"limits": {"memory_mb": 0, "cpus": 0, "pids": 0, "shm_mb": 0},   // flat; shm_mb 0 = host.default_shm_mb
+"jobs":   {"schema_version": 1, "max_lifetime_seconds": 0, "max_live": 0,
+           "ledger_retention_seconds": 0, "log_retention_seconds": 0},
+"quota":  {"schema_version": 1, "max_per_role": 0, "max_per_user": 0}
+// response
+"effective_limits": {
+  "schema_version": 1,
+  "limits": {"memory_mb": 8192, "cpus": 0.0, "pids": 0, "shm_mb": 2048},
+  "jobs":   {"max_lifetime_seconds": 0, "max_live": 0, "ledger_retention_seconds": 0, "log_retention_seconds": 0},
+  "quota":  {"max_per_role": 0, "max_per_user": 0},
+  "applied": "now",                       // or "next_instance"
+  "reasons": ["memory_mb 请求 16384，宿主上限 8192"]
+}
+```
+
+| Field | Enforced by |
+| --- | --- |
+| `limits.memory_mb` / `cpus` / `pids` / `shm_mb` | Docker `mem_limit` / `nano_cpus` / `pids_limit` / `shm_size` when the instance is created |
+| `jobs.max_lifetime_seconds` | Container kills a terminal job past it, `kill_reason=max_lifetime` (procs are not capped) |
+| `jobs.max_live` | Live terminal jobs per instance; new jobs get `job_limit_reached` when full |
+| `jobs.ledger_retention_seconds` / `log_retention_seconds` | How long ended jobs stay in the job ledgers / their log files stay in the instance |
+| `quota.max_per_role` / `max_per_user` | Concurrent instances per digital person / owner, checked atomically when a new instance takes a slot (409 `role_limit` / `user_limit` with the holders) |
+
+Values are fixed when the instance is created. On reuse, the same values reuse the instance
+(`applied: "now"`); different values rebuild an idle instance (`policy_changed`, the work area and
+`/tmp` stay) or, if it is busy, keep it running with its old values, echo those, and answer
+`applied: "next_instance"`. After a restart the Hub reads the values back from `HostConfig` and the
+instance's job env (`limits` / `jobs` are `null` only if they cannot be read). Network policy is
+unchanged and still switches live. The work-area soft cap and idle release are the platform's;
+the Hub only reports usage.
+
+Host protection stays in `config/system.yaml` as ceilings (`0` = uncapped). A request of `0` takes
+the ceiling, a ceiling of `0` takes the request, otherwise the smaller one wins and `reasons` says so.
+Finally, values beyond what the host actually has (Docker's `NCPU` and `MemTotal`, the kernel's
+`pid_max`; `/dev/shm` counts against memory) are cut down to it and explained in `reasons`
+(e.g. `cpus 64 超过宿主核数 32，已按宿主核数截断`) instead of failing the acquire, so one
+misconfigured value cannot lock every user out:
+
+| Key | Default | Behavior |
+| --- | --- | --- |
+| `host.max_instances` | 0 | Live v2 instances on this host; when full acquire returns 409 `host_limit` (no holders) |
+| `host.ceiling_cpus` / `ceiling_memory_mb` / `ceiling_pids` / `ceiling_shm_mb` | 0 | Caps on the requested resources |
+| `host.default_shm_mb` | 2048 | `/dev/shm` when the request has no `shm_mb` (Docker has no "unlimited"); must be > 0 |
+| `work_area.jobs_wait_max` | 60 | Cap of one `GET /v2/work-areas/{id}/jobs` long-poll in seconds (`0` = uncapped) |
+| `work_area.idle_backstop_ttl` | 86400 | Hub backstop for instances without API traffic; work areas remain |
+
+`GET /v2/capabilities` reports `computer_policy: 1` and the protocol limits callers must respect,
+declared in `src/protocol.py` (container-side values are checked against `images/ubuntu/app` by
+`tests/unit/test_protocol.py`):
+
+```json
+"protocol": {"schema_version": 1,
+  "terminal": {"wait_max_seconds": 120, "timeout_max_seconds": 300, "kill_grace_seconds": 5,
+               "output_head_bytes": 25600, "output_tail_bytes": 25600},
+  "procs": {"read_wait_max_seconds": 120, "read_max_bytes": 16777216},
+  "jobs_feed": {"wait_max_seconds": 60},
+  "view": {"default_chars": 16000, "min_chars": 256, "max_chars": 1000000},
+  "context": {"max_files": 64, "max_file_bytes": 1048576},
+  "workspace_files": {"max_file_bytes": 1048576},
+  "files": {"list_max": 5000, "checksums_max_paths": 128, "self_exclude_max": 16}}
+```
+
+Waits are truncated by the container, so callers can ask for what they want; `view`, `context`,
+`workspace_files` and `files.checksums_max_paths` / `self_exclude_max` are rejected when exceeded.
+For backends that predate `computer_policy`, `limits` in capabilities still lists the values in
+effect when nothing is sent (`max_per_role`, `max_per_user`, `job_max_lifetime`, `max_live_jobs`,
+`job_ledger_retention`, `job_log_retention`: all `0`), plus `jobs_wait_max` and `idle_backstop_ttl`.
