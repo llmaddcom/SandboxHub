@@ -601,10 +601,10 @@ SandboxHub/
 # Test dependencies (includes pytest-xdist)
 pip install -e ".[dev]"
 
-# Full run (~12 s): orchestrator tests/ (unit + integration, ~4 s serial, faster than -n), then
-# the sandbox app (real tmux and subprocesses, mostly waiting; -n auto ~7 s instead of ~48 s).
-# The temporary WORK_AREA_ROOT keeps tests off the work area configured in .env
-WORK_AREA_ROOT=$(mktemp -d) python -m pytest -q && PYTHONPATH=images/ubuntu python -m pytest -q images/ubuntu/tests -n auto
+# Full run before a PR (~15 s): syncs the working tree into a snapshot outside the repo, then runs
+# orchestrator tests/ (unit + integration, serial, faster than -n) and the sandbox app (real tmux and
+# subprocesses, -n auto) in parallel, with a temporary WORK_AREA_ROOT and no .env. See --help.
+scripts/ci.sh
 
 # Build image for a specific architecture
 docker build --platform linux/amd64 -t sandbox-ubuntu:latest images/ubuntu/
@@ -615,7 +615,7 @@ docker run -d --name sandbox --shm-size=2g \
   sandbox-ubuntu:latest
 ```
 
-- While developing, run only the tests that cover your change, e.g. `python -m pytest -q tests/unit/test_warm_pool.py` or `PYTHONPATH=images/ubuntu python -m pytest -q images/ubuntu/tests/test_procs.py`. Run the full line before opening a PR.
+- While developing, run only the tests that cover your change, e.g. `python -m pytest -q tests/unit/test_warm_pool.py` or `PYTHONPATH=images/ubuntu python -m pytest -q images/ubuntu/tests/test_procs.py`. Run `scripts/ci.sh` before opening a PR.
 - The two suites stay separate invocations: both directories are packages named `tests`, so one pytest run cannot collect them together.
 - `addopts` in `pyproject.toml` sets `--dist worksteal --maxprocesses 32`. It only applies with `-n`; the cap keeps timing-sensitive tests from starving on many-core hosts.
 - `tests/conftest.py` fails any Hub test that runs longer than 30 s instead of letting it hang the run. The live acceptance tests in `tests/integration/test_work_area_live.py` (v1 and layout v2) stay skipped unless `SANDBOXHUB_LIVE=1` and are exempt from the 30 s limit (see Work-area v2).
