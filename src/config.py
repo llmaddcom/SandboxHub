@@ -46,7 +46,6 @@ SYSTEM_KNOBS: tuple[SystemKnob, ...] = (
     SystemKnob("warm_pool.ubuntu", "WARM_POOL_UBUNTU", "ubuntu 预热容器数"),
     SystemKnob("warm_pool.code", "WARM_POOL_CODE", "code 预热容器数"),
     SystemKnob("warm_pool.maintain_interval", "POOL_MAINTAIN_INTERVAL", "预热池补齐检查间隔（秒）"),
-    SystemKnob("sandbox.api_port", "SANDBOX_API_PORT", "容器内沙盒 FastAPI 端口"),
     SystemKnob("sandbox.idle_ttl", "SANDBOX_IDLE_TTL", "已分配沙盒闲置回收阈值（秒，0=关闭）"),
     SystemKnob("sandbox.file_upload_max_bytes", "FILE_UPLOAD_MAX_BYTES", "容器文件上传上限（字节，0=不限）"),
     SystemKnob("reconcile.interval", "RECONCILE_INTERVAL", "周期对账间隔（秒）"),
@@ -81,6 +80,43 @@ SYSTEM_KNOBS: tuple[SystemKnob, ...] = (
     SystemKnob("host.default_shm_mb", "HOST_DEFAULT_SHM_MB", "平台没给 shm_mb（或给 0）时实例 /dev/shm 的大小（MB，须大于 0）"),
 )
 SYSTEM_FIELDS: frozenset[str] = frozenset(k.field for k in SYSTEM_KNOBS)
+
+
+@dataclass(frozen=True)
+class DeployItem:
+    """部署项声明（``.env``）：``key`` 即 Settings 字段名与环境变量名；类型与默认值取自 Settings。
+
+    ``category``：``host``（本机）、``network``（网络）、``storage``（对象存储连接）、``keys``（密钥）。
+    导出为 ``deploy/schema/hub-env.json``（``scripts/gen_deploy_schema.py``），部署工具按它渲染 ``.env``。
+    """
+
+    key: str
+    category: str
+    description: str
+    secret: bool = False
+
+
+# 部署项声明表：与 Settings 里系统键以外的字段一一对应（tests/unit/test_deploy_schema.py 守护）。
+DEPLOY_ITEMS: tuple[DeployItem, ...] = (
+    DeployItem("SANDBOX_HUB_HOST", "host", "监听地址；v2 要求只绑本机回环（并配置 SANDBOX_HUB_API_KEY），否则 /v2/capabilities 判不安全"),
+    DeployItem("SANDBOX_HUB_PORT", "host", "监听端口"),
+    DeployItem("CONTAINER_LABEL", "host", "受管容器标签：同机多个 Hub 实例按它区分各自的容器"),
+    DeployItem("WORK_AREA_ROOT", "host", "v2 宿主数据根（工作区、实例 inputs/context、blob 缓存、角色目录挂载点）；空 = 仓库下 var/sandboxhub。须在 shared 挂载传播的文件系统上"),
+    DeployItem("SANDBOX_NETWORK", "network", "联网态 Docker 网络：须是用户自定义 bridge 网络（Hub 启动时自动创建）；配成内置 bridge 则网络策略不可用"),
+    DeployItem("SANDBOX_NETWORK_ISOLATED", "network", "断网态网络（--internal，Hub 自动创建）：策略 deny 的实例热切到这里，只能到达网关"),
+    DeployItem("SANDBOX_GATEWAY_NAME", "network", "网关容器名 = 容器内访问 MinIO 与平台 API 的固定主机名（两张网都能解析）"),
+    DeployItem("SANDBOX_GATEWAY_FORWARDS", "network", "网关额外端口转发，逗号分隔 listen=宿主可达地址:port；后端 SANDBOX_PLATFORM_API_BASE 用的端口须在这里转发"),
+    DeployItem("SANDBOX_HTTP_PROXY", "network", "注入容器的 HTTP 代理；空 = 不注入。容器内 127.0.0.1 不是宿主，用 host.docker.internal"),
+    DeployItem("SANDBOX_DNS", "network", "容器自定义 DNS，逗号分隔；空 = Docker 默认"),
+    DeployItem("SANDBOX_KEEP_DNS", "network", "不配 SANDBOX_DNS 时也保留 Docker 注入的 resolv.conf（默认镜像会覆写为公共 DNS）"),
+    DeployItem("NETGUARD_HOST_ALLOW_PORTS", "network", "v2 隔离白名单：实例可直连的宿主端口，逗号分隔"),
+    DeployItem("NETGUARD_EGRESS_ALLOW_CIDRS", "network", "v2 隔离白名单：实例可访问的私网 CIDR，逗号分隔"),
+    DeployItem("MINIO_ENDPOINT", "storage", "对象存储地址 host:port（不含 scheme，写宿主可达地址），须与后端 MINIO_ENDPOINT 指向同一实例；空 = 不具备挂载能力"),
+    DeployItem("MINIO_ACCESS_KEY", "storage", "对象存储 access key（Hub 专用的最小权限 key）", secret=True),
+    DeployItem("MINIO_SECRET_KEY", "storage", "对象存储 secret key", secret=True),
+    DeployItem("MINIO_SECURE", "storage", "对象存储是否走 TLS"),
+    DeployItem("SANDBOX_HUB_API_KEY", "keys", "API 鉴权：非空时所有请求须带 X-API-Key 且匹配（/v1/health 豁免）；后端用同名 SANDBOX_HUB_API_KEY", secret=True),
+)
 # 挪到平台的产品限制（参数 P5a，SandboxHub#111）：改由后端随 acquire 下发（src/computer_policy.py）。
 MOVED_TO_PLATFORM_FIELDS: frozenset[str] = frozenset({
     "WORK_AREA_MAX_PER_ROLE",
@@ -92,9 +128,15 @@ MOVED_TO_PLATFORM_FIELDS: frozenset[str] = frozenset({
     "WORK_AREA_IDLE_RELEASE_SECONDS",
     "WORK_AREA_SOFT_CAP_BYTES",
 })
-# 退役的 ENV：与系统键同名的旧覆盖口，以及挪到平台的旧键。启动期发现即告警并忽略（一个版本后删清单）；
-# 不列进来的话，.env 里残留的同名项会被 pydantic-settings 当成未知字段，Hub 起不来。
-RETIRED_ENV_KEYS: frozenset[str] = SYSTEM_FIELDS | MOVED_TO_PLATFORM_FIELDS
+# 降为代码常量的旧系统键（createrole_com_api#1300）：值由镜像决定，改了只会连不上容器。
+DEMOTED_TO_CONSTANT_FIELDS: frozenset[str] = frozenset({"SANDBOX_API_PORT"})
+# 退役的 ENV：与系统键同名的旧覆盖口、挪到平台的旧键与降为常量的旧键。启动期发现即告警并忽略（一个版本
+# 后删清单）；不列进来的话，.env 里残留的同名项会被 pydantic-settings 当成未知字段，Hub 起不来。
+RETIRED_ENV_KEYS: frozenset[str] = (
+    SYSTEM_FIELDS | MOVED_TO_PLATFORM_FIELDS | DEMOTED_TO_CONSTANT_FIELDS
+)
+# 容器内沙盒 API 的端口：镜像 entrypoint 写死（Dockerfile ``EXPOSE 8000``），不是旋钮。
+SANDBOX_API_PORT = 8000  # const(protocol): 容器内沙盒 FastAPI 端口，与镜像 entrypoint 一致
 
 _MISSING = object()
 # Docker 内置网络：没有内嵌 DNS 按名解析，网络策略在这些网络上不可用。
@@ -271,7 +313,6 @@ class Settings(BaseSettings):
     WARM_POOL_UBUNTU: int = 3
     WARM_POOL_CODE: int = 0
     POOL_MAINTAIN_INTERVAL: int = 30
-    SANDBOX_API_PORT: int = 8000
     SANDBOX_IDLE_TTL: int = 7200
     FILE_UPLOAD_MAX_BYTES: int = 0
     RECONCILE_INTERVAL: int = 60

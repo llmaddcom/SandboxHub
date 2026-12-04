@@ -27,8 +27,6 @@ warm_pool:
   maintain_interval: 30
 
 sandbox:
-  # 容器内沙盒 FastAPI 端口，与镜像 entrypoint 一致，一般不要改
-  api_port: 8000
   # 无 acquire/proxy 且无运行 job、活跃 tmux pane、继承 job 标记的用户进程才回收。
   # nohup / & / setsid 后代同样保活；进程活性未知、探测失败或旧镜像缺字段时保守保留。
   # 挂载容器销毁、warm 容器复位回池。后台任务不受此时长限制。0 = 关闭。

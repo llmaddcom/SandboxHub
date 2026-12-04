@@ -429,13 +429,13 @@ Full API docs available at `http://localhost:8000/docs` inside a running contain
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SANDBOX_HUB_HOST` | `0.0.0.0` | Listen address; tighten to `127.0.0.1` or an intranet IP for private deployments |
+| `SANDBOX_HUB_HOST` | `127.0.0.1` | Listen address; v2 requires loopback plus `SANDBOX_HUB_API_KEY`, otherwise `/v2/capabilities` reports it as unsafe |
 | `SANDBOX_HUB_PORT` | `8088` | SandboxHub service port |
 | `CONTAINER_LABEL` | `sandboxhub.managed` | Label on managed containers (isolates multiple instances on one host) |
 | `SANDBOX_NETWORK` | `cr-sb-net` | Docker network for *online* containers. Must be a user-defined bridge network (SandboxHub creates it idempotently); with the built-in `bridge/host/none` the network policy is unavailable (an acquire asking for `deny` gets 400; `allow` behaves as before) |
 | `SANDBOX_NETWORK_ISOLATED` | `cr-sb-isolated` | *Offline* network (`--internal`, created by SandboxHub): sandboxes with policy `deny` are hot-switched here and can only reach `cr-host` |
 | `SANDBOX_GATEWAY_NAME` | `cr-host` | Gateway container name = the fixed hostname containers use for MinIO / the createrole API; resolvable on both networks |
-| `SANDBOX_GATEWAY_FORWARDS` | _(empty)_ | Extra gateway port forwards, comma-separated `listen=host-reachable-address:port` (`host.docker.internal` = the host); the MinIO forward is added automatically from `MINIO_ENDPOINT`. Forward `8012` here when createrole uses `SANDBOX_MARKET_CLI_API_BASE=http://cr-host:8012` |
+| `SANDBOX_GATEWAY_FORWARDS` | _(empty)_ | Extra gateway port forwards, comma-separated `listen=host-reachable-address:port` (`host.docker.internal` = the host); the MinIO forward is added automatically from `MINIO_ENDPOINT`. Forward `8012` here when createrole uses `SANDBOX_PLATFORM_API_BASE=http://cr-host:8012` |
 | `SANDBOX_HTTP_PROXY` | _(empty)_ | Egress proxy injected into ubuntu containers; a host proxy must use a container-reachable address (`host.docker.internal`) |
 | `SANDBOX_DNS` | _(empty)_ | Custom container DNS (comma-separated, injected via `docker --dns`); when set, `SANDBOX_KEEP_DNS=1` is also injected so the ubuntu entrypoint does not overwrite `resolv.conf` |
 | `SANDBOX_KEEP_DNS` | `false` | `true` = always inject `SANDBOX_KEEP_DNS=1` so containers keep the Docker-injected `resolv.conf` (host `daemon.json` / `--dns`). Needs a rebuilt image |
@@ -444,6 +444,10 @@ Full API docs available at `http://localhost:8000/docs` inside a running contain
 | `MINIO_SECURE` | `false` | `true` = use https for MinIO |
 | `SANDBOX_HUB_API_KEY` | _(empty)_ | Optional auth: when set, every request must carry a matching `X-API-Key` header (401 otherwise); `/v1/health` is exempt |
 
+These items are declared once in `DEPLOY_ITEMS` (`src/config.py`); `python scripts/gen_deploy_schema.py`
+exports them to `deploy/schema/hub-env.json` (same shape as createrole's `deploy/schema/api-env.json`)
+for deployment tools that render `.env`.
+
 ### `config/system.yaml`: system tuning (in git, changed via PR)
 
 | Key | Default | Description |
@@ -451,7 +455,6 @@ Full API docs available at `http://localhost:8000/docs` inside a running contain
 | `image.ubuntu` / `image.code` | `sandbox-ubuntu:latest` / `sandbox-code:latest` | Image name per profile |
 | `warm_pool.ubuntu` / `warm_pool.code` | `3` / `0` (this repo's live box: ubuntu=1) | Pre-warmed containers, 0 = cold start on acquire |
 | `warm_pool.maintain_interval` | `30` | Seconds between pool replenishment checks |
-| `sandbox.api_port` | `8000` | FastAPI port inside the container; matches the image entrypoint |
 | `sandbox.idle_ttl` | `7200` | Reclaim only after request inactivity and confirmed absence of running jobs (seconds), 0 = off |
 | `sandbox.file_upload_max_bytes` | `0` | Container file upload size cap in bytes, 0 = unlimited; applies to newly created containers |
 | `reconcile.interval` | `60` | Reconciler period (seconds) |
@@ -518,7 +521,7 @@ reach the gateway container `cr-host` (`images/gateway`, alpine + socat), attach
 which forwards exactly two platform channels to the host: MinIO (dropped once FUSE goes away) and the
 createrole API (the memory CLI and `/opt/cr/tools/cr_tools.py`). Deployment: `SANDBOX_NETWORK` must be a user-defined network
 (default `cr-sb-net`; delete any old `SANDBOX_NETWORK=bridge` from `.env`), `MINIO_ENDPOINT` becomes a
-host-reachable address, createrole's `SANDBOX_MARKET_CLI_API_BASE` becomes `http://cr-host:<port>` with
+host-reachable address, createrole's `SANDBOX_PLATFORM_API_BASE` becomes `http://cr-host:<port>` with
 that port listed in `SANDBOX_GATEWAY_FORWARDS`, and the gateway image is built / imported with the
 others (`scripts/build-images.sh gateway`). Optional belt-and-braces for Docker < 28: a host firewall rule
 dropping new inbound connections from the isolated subnet. Acceptance inside a `deny` container: LAN /
@@ -682,6 +685,10 @@ to `SANDBOX_HIDDEN_ROOTS` (the file API refuses writes there like under `/self/.
 reports the full rule list as the `exclude` of `self` in the effective report. A different
 list means a different mount, so the instance is rebuilt like any other mount change.
 
+`env` on a v2 acquire is injected when the instance's container is created and ignored when an
+instance is reused. createrole sends the user's time zone as `{"TZ": "<IANA name>"}` this way; the
+images' baked-in `TZ=Asia/Shanghai` only applies when no `TZ` is sent.
+
 v2 accepts only the role mounts `self` (prefix exactly the role root) and `diary` (read-only);
 `cwd` may be omitted and must otherwise equal the layout's cwd. `workspace_files` accepts only
 `AGENTS.md` (≤ 1 MiB) and replaces the set as a whole: a name left out becomes empty. An
@@ -823,7 +830,7 @@ instance's API traffic flowing, so `idle_backstop_ttl` only removes it once the 
 been gone that long. v1 warm containers delete leftover procs during their reset before
 returning to the pool. Engines reach the platform (model-gateway proxy, platform MCP) at the
 same address the sandbox CLIs use, the gateway host alias and forwarded port in
-`SANDBOX_MARKET_CLI_API_BASE` (e.g. `http://cr-host:8013`): the v2 gateway is attached to both
+`SANDBOX_PLATFORM_API_BASE` (e.g. `http://cr-host:8013`): the v2 gateway is attached to both
 v2 networks under the `SANDBOX_GATEWAY_NAME` alias and forwards `SANDBOX_GATEWAY_FORWARDS`,
 and netguard admits instance → gateway and gateway → host on both, so isolated (`deny`)
 instances keep that path and no extra egress rule is needed.

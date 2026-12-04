@@ -36,7 +36,7 @@ from src.computer_policy import (
     report as limits_report,
     resolve as resolve_limits,
 )
-from src.config import settings
+from src.config import SANDBOX_API_PORT, settings
 from src.manager.container_manager import Bind, ContainerManager
 from src.manager.fs_sidecar import FsSidecar, RoleMounts
 from src.manager import layouts
@@ -1030,7 +1030,7 @@ class WorkAreaService:
         info = instance.container_info
         async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
             response = await client.get(
-                f"http://{info.container_ip}:{settings.SANDBOX_API_PORT}/api/terminal/activity",
+                f"http://{info.container_ip}:{SANDBOX_API_PORT}/api/terminal/activity",
                 headers={SANDBOX_TOKEN_HEADER: instance.api_token},
             )
             response.raise_for_status()

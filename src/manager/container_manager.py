@@ -22,7 +22,7 @@ import httpx
 from loguru import logger
 
 from src.computer_policy import MIB, HostCapacity, InstanceLimits, JobLimits
-from src.config import settings
+from src.config import SANDBOX_API_PORT, settings
 from src.manager import layouts
 from src.models import (
     LAYOUT_VERSION_LABEL,
@@ -633,7 +633,7 @@ class ContainerManager:
         """TCP 探测容器 API 端口是否可连接。"""
         try:
             _, writer = await asyncio.wait_for(
-                asyncio.open_connection(container_ip, settings.SANDBOX_API_PORT),
+                asyncio.open_connection(container_ip, SANDBOX_API_PORT),
                 timeout=timeout,
             )
             writer.close()
@@ -661,7 +661,7 @@ class ContainerManager:
         失败抛 RuntimeError，由调用方销毁容器——上一任租户的文件、会话状态与进程未清干净的
         容器绝不能回 pool（跨租户串台）。
         """
-        api_base = f"http://{container_ip}:{settings.SANDBOX_API_PORT}"
+        api_base = f"http://{container_ip}:{SANDBOX_API_PORT}"
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
                 await self._remove_procs(client, api_base)

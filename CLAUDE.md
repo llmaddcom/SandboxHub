@@ -16,7 +16,7 @@
 ## 参数
 
 - 每个数字先判归属：
-  - 部署接入 → `.env`；
+  - 部署接入 → `.env`（在 `src/config.py` 的 `DEPLOY_ITEMS` 声明，`python scripts/gen_deploy_schema.py` 导出 `deploy/schema/hub-env.json` 给部署工具）；
   - Hub 工程调优与宿主天花板 → `config/system.yaml`（在 `src/config.py` 的 `SYSTEM_KNOBS` 声明）；
   - 平台策略（资源上限、job 寿命与保留、空闲回收、实例并发、工作区上限）→ 由后端随 acquire 下发（`src/computer_policy.py`），Hub 只留宿主级兜底；
   - 协议与安全边界 → 代码常量，行尾写 `# const(<类别>): 理由`。

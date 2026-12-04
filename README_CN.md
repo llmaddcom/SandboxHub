@@ -384,13 +384,13 @@ Ubuntu 容器对外暴露 40+ REST 接口和 30+ MCP 工具，主要分类：
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `SANDBOX_HUB_HOST` | `0.0.0.0` | 监听地址；私有化部署建议收紧为 `127.0.0.1` 或内网 IP |
+| `SANDBOX_HUB_HOST` | `127.0.0.1` | 监听地址；v2 要求只绑本机回环并配置 `SANDBOX_HUB_API_KEY`，否则 `/v2/capabilities` 判不安全 |
 | `SANDBOX_HUB_PORT` | `8088` | SandboxHub 服务端口 |
 | `CONTAINER_LABEL` | `sandboxhub.managed` | 受管容器标签（同机多实例隔离用） |
 | `SANDBOX_NETWORK` | `cr-sb-net` | 联网态容器所在 Docker 网络。须是用户自定义 bridge 网络（Hub 启动时幂等创建）；配成内置 `bridge/host/none` 则网络策略不可用（acquire 请求 deny 被 400 拒绝，联网态行为同旧版） |
 | `SANDBOX_NETWORK_ISOLATED` | `cr-sb-isolated` | 断网态网络（`--internal`，Hub 幂等创建）：策略 `deny` 的沙盒热切到这里，只能到达 `cr-host` |
 | `SANDBOX_GATEWAY_NAME` | `cr-host` | 网关容器名 = 容器内访问 MinIO / createrole API 的固定主机名，两张网都能按名解析 |
-| `SANDBOX_GATEWAY_FORWARDS` | （空）| 网关额外端口转发，逗号分隔 `listen=宿主可达地址:port`（`host.docker.internal` 即宿主）；MinIO 转发按 `MINIO_ENDPOINT` 自动加入。createrole 的 `SANDBOX_MARKET_CLI_API_BASE=http://cr-host:8012` 时这里须转发 `8012` |
+| `SANDBOX_GATEWAY_FORWARDS` | （空）| 网关额外端口转发，逗号分隔 `listen=宿主可达地址:port`（`host.docker.internal` 即宿主）；MinIO 转发按 `MINIO_ENDPOINT` 自动加入。createrole 的 `SANDBOX_PLATFORM_API_BASE=http://cr-host:8012` 时这里须转发 `8012` |
 | `SANDBOX_HTTP_PROXY` | （空）| 注入 ubuntu 容器的出网代理；宿主代理须写容器可达地址（`host.docker.internal`） |
 | `SANDBOX_DNS` | （空）| 容器自定义 DNS（逗号分隔，经 `docker --dns` 注入）；非空时同时注入 `SANDBOX_KEEP_DNS=1`，使 ubuntu 镜像 entrypoint 不覆写 `resolv.conf` |
 | `SANDBOX_KEEP_DNS` | `false` | `true`=始终注入 `SANDBOX_KEEP_DNS=1`，容器保留 Docker 注入的 `resolv.conf`（宿主 `daemon.json`/`--dns`）。需重建镜像后生效 |
@@ -399,6 +399,9 @@ Ubuntu 容器对外暴露 40+ REST 接口和 30+ MCP 工具，主要分类：
 | `MINIO_SECURE` | `false` | `true`=https 访问 MinIO |
 | `SANDBOX_HUB_API_KEY` | （空）| 可选鉴权：非空时所有请求须带匹配的 `X-API-Key` 头，否则 401；`/v1/health` 豁免。空=不鉴权 |
 
+这些项在 `src/config.py` 的 `DEPLOY_ITEMS` 声明一处；`python scripts/gen_deploy_schema.py` 导出部署项清单
+`deploy/schema/hub-env.json`（与 createrole 的 `deploy/schema/api-env.json` 同一形状），部署工具按它渲染 `.env`。
+
 ### `config/system.yaml`：系统调优（进 git，改动走 PR）
 
 | 键 | 默认值 | 说明 |
@@ -406,7 +409,6 @@ Ubuntu 容器对外暴露 40+ REST 接口和 30+ MCP 工具，主要分类：
 | `image.ubuntu` / `image.code` | `sandbox-ubuntu:latest` / `sandbox-code:latest` | 两种 profile 的镜像名 |
 | `warm_pool.ubuntu` / `warm_pool.code` | `3` / `0`（本仓线上 ubuntu=1） | 预热容器数，0=不预热 |
 | `warm_pool.maintain_interval` | `30` | 预热池补齐检查间隔（秒） |
-| `sandbox.api_port` | `8000` | 容器内 FastAPI 端口，与镜像 entrypoint 一致 |
 | `sandbox.idle_ttl` | `7200` | 无请求且确认无运行任务时的闲置回收阈值（秒），0=关闭 |
 | `sandbox.file_upload_max_bytes` | `0` | 容器上传单文件业务上限（字节），0=不限；新建容器生效 |
 | `reconcile.interval` | `60` | 周期对账间隔（秒） |
@@ -434,6 +436,7 @@ Ubuntu 容器对外暴露 40+ REST 接口和 30+ MCP 工具，主要分类：
 - 回显：`effective_limits = {schema_version, limits, jobs, quota, applied, reasons}`。值在建实例时定下：复用时值相同直接用（`applied=now`）；值不同且空闲就重建（`policy_changed`，工作区与 `/tmp` 保留）；正忙就保留旧实例、回显它实际在用的值，`applied=next_instance`。Hub 重启后从 HostConfig 与任务 env 读回实际值。
 - 宿主天花板（`config/system.yaml` 的 `host.*`，0 = 不封顶）：`max_instances`（整台宿主的实例数，满了 409 `host_limit`）、`ceiling_cpus` / `ceiling_memory_mb` / `ceiling_pids` / `ceiling_shm_mb`、`default_shm_mb`（2048，须大于 0）。请求 0 取天花板，天花板 0 取请求，都不为 0 取较小值，截断写进 `reasons`。最后再按宿主实际能力（Docker 报的核数与内存、内核 `pid_max`，`/dev/shm` 计入内存）截断并写明（如「cpus 64 超过宿主核数 32，已按宿主核数截断」），不让 acquire 失败：一个配错的值不能让所有用户都申请不到电脑。
 - 工作区软上限与空闲回收归平台；`/usage` 只报用量。
+- 容器时区：v2 acquire 的 `env` 在新建实例的容器时注入，复用实例时忽略。createrole 以 `{"TZ": "<IANA 名>"}` 下发用户时区；镜像里写死的 `TZ=Asia/Shanghai` 只在没下发 `TZ` 时生效。
 - `GET /v2/capabilities` 上报 `computer_policy: 1` 与 `protocol`（终端等待 120 秒、超时 300 秒、输出首尾各 25600 字节，procs 读取等待与字节上限，`/jobs` 长轮询上限，view 页长 256..1000000，context 64 个文件 / 单个 1 MiB，workspace 文件 1 MiB，文件列表上限、指纹批量 128、self 排除 16）。声明在 `src/protocol.py`，容器侧的值由 `tests/unit/test_protocol.py` 与 `images/ubuntu/app` 逐项对比。等待类超出会被截断，其余超出即拒绝。旧后端仍可读 `limits` 兼容块（不下发时的实际值，全 0）。
 
 ---
@@ -482,7 +485,7 @@ Docker ≥ 28 连宿主自身也不可达（本仓在 Docker 29.2.1 实测：容
 - `SANDBOX_NETWORK` 须是用户自定义网络（默认 `cr-sb-net`，Hub 自动创建）；旧 `.env` 里的
   `SANDBOX_NETWORK=bridge` 要删掉或改掉，否则策略 deny 被 400 拒绝。
 - `MINIO_ENDPOINT` 改写宿主可达地址（`host.docker.internal:9000`），容器内统一经 `cr-host:9000`。
-- createrole 的 `SANDBOX_MARKET_CLI_API_BASE` 改 `http://cr-host:<API 端口>`，并在
+- createrole 的 `SANDBOX_PLATFORM_API_BASE` 改 `http://cr-host:<API 端口>`，并在
   `SANDBOX_GATEWAY_FORWARDS` 转发该端口。
 - 网关镜像随其它镜像一起构建 / `docker save` 导入：`scripts/build-images.sh gateway`。
 - 兜底（可选，Docker < 28 或不信任 Docker 版本时）：宿主防火墙对隔离网段的新入站连接一律

@@ -1,0 +1,169 @@
+{
+  "schema_version": 1,
+  "service": "sandboxhub",
+  "generated_by": "scripts/gen_deploy_schema.py",
+  "keys": [
+    {
+      "key": "SANDBOX_HUB_HOST",
+      "category": "host",
+      "kind": "str",
+      "required": false,
+      "secret": false,
+      "default": "127.0.0.1",
+      "description": "监听地址；v2 要求只绑本机回环（并配置 SANDBOX_HUB_API_KEY），否则 /v2/capabilities 判不安全"
+    },
+    {
+      "key": "SANDBOX_HUB_PORT",
+      "category": "host",
+      "kind": "int",
+      "required": false,
+      "secret": false,
+      "default": "8088",
+      "description": "监听端口"
+    },
+    {
+      "key": "CONTAINER_LABEL",
+      "category": "host",
+      "kind": "str",
+      "required": false,
+      "secret": false,
+      "default": "sandboxhub.managed",
+      "description": "受管容器标签：同机多个 Hub 实例按它区分各自的容器"
+    },
+    {
+      "key": "WORK_AREA_ROOT",
+      "category": "host",
+      "kind": "str",
+      "required": false,
+      "secret": false,
+      "default": null,
+      "description": "v2 宿主数据根（工作区、实例 inputs/context、blob 缓存、角色目录挂载点）；空 = 仓库下 var/sandboxhub。须在 shared 挂载传播的文件系统上"
+    },
+    {
+      "key": "SANDBOX_NETWORK",
+      "category": "network",
+      "kind": "str",
+      "required": false,
+      "secret": false,
+      "default": "cr-sb-net",
+      "description": "联网态 Docker 网络：须是用户自定义 bridge 网络（Hub 启动时自动创建）；配成内置 bridge 则网络策略不可用"
+    },
+    {
+      "key": "SANDBOX_NETWORK_ISOLATED",
+      "category": "network",
+      "kind": "str",
+      "required": false,
+      "secret": false,
+      "default": "cr-sb-isolated",
+      "description": "断网态网络（--internal，Hub 自动创建）：策略 deny 的实例热切到这里，只能到达网关"
+    },
+    {
+      "key": "SANDBOX_GATEWAY_NAME",
+      "category": "network",
+      "kind": "str",
+      "required": false,
+      "secret": false,
+      "default": "cr-host",
+      "description": "网关容器名 = 容器内访问 MinIO 与平台 API 的固定主机名（两张网都能解析）"
+    },
+    {
+      "key": "SANDBOX_GATEWAY_FORWARDS",
+      "category": "network",
+      "kind": "str",
+      "required": false,
+      "secret": false,
+      "default": null,
+      "description": "网关额外端口转发，逗号分隔 listen=宿主可达地址:port；后端 SANDBOX_PLATFORM_API_BASE 用的端口须在这里转发"
+    },
+    {
+      "key": "SANDBOX_HTTP_PROXY",
+      "category": "network",
+      "kind": "str",
+      "required": false,
+      "secret": false,
+      "default": null,
+      "description": "注入容器的 HTTP 代理；空 = 不注入。容器内 127.0.0.1 不是宿主，用 host.docker.internal"
+    },
+    {
+      "key": "SANDBOX_DNS",
+      "category": "network",
+      "kind": "str",
+      "required": false,
+      "secret": false,
+      "default": null,
+      "description": "容器自定义 DNS，逗号分隔；空 = Docker 默认"
+    },
+    {
+      "key": "SANDBOX_KEEP_DNS",
+      "category": "network",
+      "kind": "bool",
+      "required": false,
+      "secret": false,
+      "default": "false",
+      "description": "不配 SANDBOX_DNS 时也保留 Docker 注入的 resolv.conf（默认镜像会覆写为公共 DNS）"
+    },
+    {
+      "key": "NETGUARD_HOST_ALLOW_PORTS",
+      "category": "network",
+      "kind": "str",
+      "required": false,
+      "secret": false,
+      "default": null,
+      "description": "v2 隔离白名单：实例可直连的宿主端口，逗号分隔"
+    },
+    {
+      "key": "NETGUARD_EGRESS_ALLOW_CIDRS",
+      "category": "network",
+      "kind": "str",
+      "required": false,
+      "secret": false,
+      "default": null,
+      "description": "v2 隔离白名单：实例可访问的私网 CIDR，逗号分隔"
+    },
+    {
+      "key": "MINIO_ENDPOINT",
+      "category": "storage",
+      "kind": "str",
+      "required": false,
+      "secret": false,
+      "default": null,
+      "description": "对象存储地址 host:port（不含 scheme，写宿主可达地址），须与后端 MINIO_ENDPOINT 指向同一实例；空 = 不具备挂载能力"
+    },
+    {
+      "key": "MINIO_ACCESS_KEY",
+      "category": "storage",
+      "kind": "str",
+      "required": false,
+      "secret": true,
+      "default": null,
+      "description": "对象存储 access key（Hub 专用的最小权限 key）"
+    },
+    {
+      "key": "MINIO_SECRET_KEY",
+      "category": "storage",
+      "kind": "str",
+      "required": false,
+      "secret": true,
+      "default": null,
+      "description": "对象存储 secret key"
+    },
+    {
+      "key": "MINIO_SECURE",
+      "category": "storage",
+      "kind": "bool",
+      "required": false,
+      "secret": false,
+      "default": "false",
+      "description": "对象存储是否走 TLS"
+    },
+    {
+      "key": "SANDBOX_HUB_API_KEY",
+      "category": "keys",
+      "kind": "str",
+      "required": false,
+      "secret": true,
+      "default": null,
+      "description": "API 鉴权：非空时所有请求须带 X-API-Key 且匹配（/v1/health 豁免）；后端用同名 SANDBOX_HUB_API_KEY"
+    }
+  ]
+}
