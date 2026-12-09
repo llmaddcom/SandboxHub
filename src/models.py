@@ -36,8 +36,6 @@ TMP_BOUND_LABEL = "sandboxhub.tmp-bound"
 # ``diary`` = 叠在其上的只读日记。v1 的角色目录一律在 ``/workspace/role/<name>``。
 V2_ROLE_TARGETS = {"self": "/self", "diary": "/self/diary"}
 V2_SELF_EXCLUDE = ("/.cr/**",)
-# 平台保留目录：v2 实例里 /self 下列不出、经文件端点写入会被拒绝。
-V2_SELF_HIDDEN = ("/self/.cr",)
 # 后端随 ``self`` 挂载附带的排除规则（#73）：相对角色空间根的目录子树，如 ``avatar/**``；
 # 开头的 ``/`` 可有可无（同样相对 /self 根）。只接受「字面路径」或「字面路径/**」，平台据此
 # 推出要隐藏的目录，保证列不出、也写不进。条数上限见 ``src/protocol.py`` 的 ``SELF_EXCLUDE_MAX``。
@@ -149,6 +147,30 @@ class ManagedContainer:
         return self.labels.get(V2_LABEL) == "true"
 
 
+MOUNT_TARGET_MAX_LEN = 255  # const(protocol): 挂载位置的长度上限，超出 400 invalid_mount
+
+
+def normalize_mount_target(target) -> str:
+    """校验平台随挂载项下发的容器内位置（#124），返回原值；``None`` = 没给，返回空串。
+
+    只接受规范化的绝对路径：``/`` 开头、不是根、不含 ``.`` ``..`` 空段与多余的 ``/``，每段只含
+    字母数字与 ``._-``。非法时抛 ``ValueError``（调用方映射为 ``invalid_mount``）。
+    """
+    if target is None:
+        return ""
+    if (
+        not isinstance(target, str)
+        or not target.startswith("/")
+        or len(target) > MOUNT_TARGET_MAX_LEN
+        or any(
+            seg in (".", "..") or not _EXCLUDE_SEGMENT.match(seg)
+            for seg in target[1:].split("/")
+        )
+    ):
+        raise ValueError(f"target 须是规范化的容器内绝对路径（不含 .. 与多余的 /）：{target!r}")
+    return target
+
+
 # ── v2：按工作区分配的执行实例（ADR 0025）──────────────────────────────────────
 
 RoleMountMode = Literal["ro", "rw"]
@@ -157,7 +179,8 @@ RoleMountMode = Literal["ro", "rw"]
 @dataclass(frozen=True)
 class RoleMountSpec:
     """一个角色空间目录：MinIO ``bucket/prefix`` 经 cr-fs rclone 挂载，再 bind 到实例里的
-    ``target``（v1：``/workspace/role/<name>``；v2：见 ``V2_ROLE_TARGETS``）。
+    ``target``（v1：``/workspace/role/<name>``；v2：平台下发的 ``explicit_target``，没给见
+    ``V2_ROLE_TARGETS``）。
     同一 (bucket, prefix, mode, exclude) 的多个实例共用一个挂载。"""
     name: str
     bucket: str
@@ -166,6 +189,8 @@ class RoleMountSpec:
     layout_version: int = 1
     # 后端附带的排除规则（相对形式，见 ``normalize_self_exclude``）；只对 v2 ``self`` 有效
     extra_exclude: tuple[str, ...] = ()
+    # 平台下发的容器内位置（见 ``normalize_mount_target``）；空 = 没给，按挂载名取默认位置。只对 v2 有效
+    explicit_target: str = ""
 
     @property
     def is_v2_self(self) -> bool:
@@ -186,15 +211,8 @@ class RoleMountSpec:
 
     @property
     def hidden_dirs(self) -> tuple[str, ...]:
-        """实例里要按平台保留目录拒绝写入的路径（容器内绝对路径）。"""
-        if not self.is_v2_self:
-            return ()
-        dirs = list(V2_SELF_HIDDEN)
-        for rule in self.extra_exclude:
-            path = f"{self.target}/{rule.removesuffix('/**')}"
-            if path not in dirs:
-                dirs.append(path)
-        return tuple(dirs)
+        """实例里要按平台保留目录拒绝写入的路径（容器内绝对路径）：排除规则落在 ``target`` 下的目录。"""
+        return tuple(f"{self.target}{rule.removesuffix('/**')}" for rule in self.exclude)
 
     @property
     def key(self) -> str:
@@ -207,6 +225,8 @@ class RoleMountSpec:
     @property
     def target(self) -> str:
         if self.layout_version >= 2:
+            if self.explicit_target:
+                return self.explicit_target
             return V2_ROLE_TARGETS.get(self.name, f"/self/{self.name}")
         return f"/workspace/role/{self.name}"
 

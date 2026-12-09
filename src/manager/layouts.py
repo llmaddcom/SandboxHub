@@ -18,6 +18,7 @@ v2（借 Linux 目录约定，用根目录区分归属）::
     /workspace/AGENTS.md      ro  平台写的盘说明书（workspace_files，单文件只读 bind）
     /self                     ro|rw  角色空间根（rclone 排除 .cr/）
     /self/diary               ro  日记（叠在 /self 之上的只读挂载）
+                              角色目录的位置可由平台随挂载项的 target 下发（#124）；上面两行是没给时的默认值
     /mnt/drive                ro  授权文件（硬链接视图，机制同 v1 inputs）
     /opt/cr                   ro  平台生成文件（同 v1 context，可嵌套）
     /tmp                      rw  请求带 tmp 规则时是工作区的宿主目录 tmp/（实例回收后仍可列举、读取，
@@ -36,6 +37,15 @@ from src.models import V2_ROLE_TARGETS
 WORKSPACE_FILES = ("AGENTS.md",)
 # 不再下发的平台文件：早先单文件 bind 在宿主 work/ 里留下的空挂载点，取实例前清掉（#99）
 RETIRED_WORKSPACE_FILES = ("CLAUDE.md",)
+# 容器自身的系统目录：平台下发的挂载位置不得落在其中（/root 是容器 app 与 HOME 所在）
+SYSTEM_ROOTS = (  # const(protocol): 挂载位置的保留集合，落入即 400 invalid_mount
+    "/proc", "/sys", "/dev", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64",
+    "/boot", "/run", "/var", "/root",
+)
+
+
+def _within(path: str, root: str) -> bool:
+    return path == root or path.startswith(root + "/")
 
 
 @dataclass(frozen=True)
@@ -54,6 +64,38 @@ class Layout:
     def role_names(self) -> frozenset[str] | None:
         """允许的角色目录名；None = 不限（v1 按名字落在 /workspace/role/<name>）。"""
         return frozenset(V2_ROLE_TARGETS) if self.version >= 2 else None
+
+    @property
+    def managed_roots(self) -> tuple[str, ...]:
+        """编排层自己管理的位置：工作区、授权文件、平台生成文件、/tmp。"""
+        return (self.cwd, self.inputs_target, self.context_target, "/tmp")
+
+    def reserved_root(self, target: str) -> str | None:
+        """``target`` 撞上的保留位置；不冲突返回 None。
+
+        不得落在编排层管理的位置或容器系统目录之内，也不得盖住编排层管理的位置（是其上级）。
+        """
+        for root in self.managed_roots:
+            if _within(target, root) or _within(root, target):
+                return root
+        return next((root for root in SYSTEM_ROOTS if _within(target, root)), None)
+
+    def mount_env(self, mounts) -> dict[str, str] | None:
+        """有挂载带平台下发的位置时，只读位置、保留目录与技能目录按实际挂载位置推出（覆盖 ``env``
+        里的默认值）；都没带返回 None，实例环境与引入 target 之前逐项相同。"""
+        if not any(m.explicit_target for m in mounts):
+            return None
+        fixed = [r for r in self.readonly_roots if r not in V2_ROLE_TARGETS.values()]
+        readonly = dict.fromkeys([*fixed, *(m.target for m in mounts if m.mode == "ro")])
+        hidden = dict.fromkeys(d for m in mounts for d in m.hidden_dirs)
+        out = {
+            "SANDBOX_READONLY_ROOTS": ":".join(readonly),
+            "SANDBOX_HIDDEN_ROOTS": ":".join(hidden),
+        }
+        self_mount = next((m for m in mounts if m.name == "self"), None)
+        if self_mount is not None:
+            out["CR_SKILLS_DIR"] = f"{self_mount.target}/skills"
+        return out
 
     def env(self) -> dict[str, str]:
         """注入实例的布局环境变量。v1 保持引入 v2 之前的取值，一项不增。"""

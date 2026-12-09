@@ -500,3 +500,122 @@ def test_build_wa_env_merges_instance_hidden_roots():
     assert env["SANDBOX_HIDDEN_ROOTS"] == "/self/.cr:/self/avatar"
     v1 = manager._build_wa_env("code", "tok", None, 1, ("/self/avatar",), JobLimits())
     assert "SANDBOX_HIDDEN_ROOTS" not in v1
+
+
+# ── 布局 v2：平台下发的挂载位置（#124）──────────────────────────────────────────
+
+
+def _at(name, prefix, target, mode="rw", **kw):
+    return RoleMountSpec(name, "b", prefix, mode, layout_version=2, explicit_target=target, **kw)
+
+
+def test_normalize_mount_target_accepts_normalized_absolute_paths():
+    from src.models import normalize_mount_target
+
+    assert normalize_mount_target(None) == ""
+    assert normalize_mount_target("/self") == "/self"
+    assert normalize_mount_target("/home/agent/.notes-1") == "/home/agent/.notes-1"
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["", "/", "self", "/self/", "//self", "/self//diary", "/self/../etc", "/self/.", "/a b", "/a:b", 7, "/" + "a" * 255],
+)
+def test_normalize_mount_target_rejects_invalid(target):
+    from src.models import normalize_mount_target
+
+    with pytest.raises(ValueError):
+        normalize_mount_target(target)
+
+
+def test_explicit_target_moves_mount_and_hidden_dirs_but_not_key():
+    moved = _at("self", "roles/r1", "/home/agent", extra_exclude=("avatar/**",))
+    assert moved.target == "/home/agent"
+    assert moved.hidden_dirs == ("/home/agent/.cr", "/home/agent/avatar")
+    # 位置不进 rclone 挂载的 key：同一前缀挂到不同位置的实例共用一个挂载
+    assert moved.key == RoleMountSpec(
+        "self", "b", "roles/r1", "rw", layout_version=2, extra_exclude=("avatar/**",)
+    ).key
+    assert _at("diary", "roles/r1/diary", "/journal", "ro").hidden_dirs == ()
+
+
+def test_validate_spec_accepts_targets_including_nested():
+    validate_spec(
+        _spec(
+            layout_version=2,
+            mounts=[
+                _at("self", "roles/r1", "/home/agent"),
+                _at("diary", "roles/r1/diary", "/home/agent/diary", "ro"),
+            ],
+        )
+    )
+    # 只给一项也行：另一项沿用默认位置
+    validate_spec(
+        _spec(
+            layout_version=2,
+            mounts=[_at("self", "roles/r1", "/home/agent"), _v2("diary", "roles/r1/diary", "ro")],
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "/workspace", "/workspace/role", "/mnt/drive", "/mnt/drive/x", "/mnt", "/opt/cr", "/opt/cr/tools",
+        "/opt", "/tmp", "/tmp/x", "/etc/x", "/usr", "/proc/1", "/root", "/self/../etc", "relative",
+    ],
+)
+def test_validate_spec_rejects_reserved_or_malformed_target(target):
+    with pytest.raises(WorkAreaError) as ei:
+        validate_spec(_spec(layout_version=2, mounts=[_at("self", "roles/r1", target)]))
+    assert ei.value.status == 400 and ei.value.reason == "invalid_mount"
+
+
+def test_validate_spec_rejects_duplicate_targets_and_target_on_v1():
+    for mounts in (
+        [_at("self", "roles/r1", "/home/agent"), _at("diary", "roles/r1/diary", "/home/agent", "ro")],
+        # 与另一项的默认位置相同
+        [_at("self", "roles/r1", "/self/diary"), _v2("diary", "roles/r1/diary", "ro")],
+    ):
+        with pytest.raises(WorkAreaError) as ei:
+            validate_spec(_spec(layout_version=2, mounts=mounts))
+        assert ei.value.reason == "invalid_mount"
+    v1 = RoleMountSpec("skills", "b", "roles/r1/skills", "ro", explicit_target="/skills")
+    with pytest.raises(WorkAreaError) as ei:
+        validate_spec(_spec(mounts=[v1]))
+    assert ei.value.reason == "invalid_mount"
+
+
+def test_layout_mount_env_follows_targets_only_when_given():
+    from src.computer_policy import JobLimits
+    from src.manager import layouts
+    from src.manager.container_manager import ContainerManager
+
+    legacy = [_v2("self", "roles/r1"), _v2("diary", "roles/r1/diary", "ro")]
+    assert layouts.V2.mount_env(legacy) is None
+    moved = [
+        _at("self", "roles/r1", "/home/agent", extra_exclude=("avatar/**",)),
+        _at("diary", "roles/r1/diary", "/home/agent/diary", "ro"),
+    ]
+    mount_env = layouts.V2.mount_env(moved)
+    assert mount_env == {
+        "SANDBOX_READONLY_ROOTS": "/mnt/drive:/opt/cr:/workspace/AGENTS.md:/home/agent/diary",
+        "SANDBOX_HIDDEN_ROOTS": "/home/agent/.cr:/home/agent/avatar",
+        "CR_SKILLS_DIR": "/home/agent/skills",
+    }
+    # 位置与默认值相同的请求，推出的环境也与默认值同集合
+    same = layouts.V2.mount_env(
+        [_at("self", "roles/r1", "/self"), _at("diary", "roles/r1/diary", "/self/diary", "ro")]
+    )
+    default = layouts.V2.env()
+    assert same["SANDBOX_HIDDEN_ROOTS"] == default["SANDBOX_HIDDEN_ROOTS"]
+    assert same["CR_SKILLS_DIR"] == default["CR_SKILLS_DIR"]
+    assert set(same["SANDBOX_READONLY_ROOTS"].split(":")) == set(default["SANDBOX_READONLY_ROOTS"].split(":"))
+
+    manager = ContainerManager.__new__(ContainerManager)
+    manager._build_container_env = lambda sandbox_type, extra_env: {}
+    hidden = tuple(d for m in moved for d in m.hidden_dirs)
+    env = manager._build_wa_env("code", "tok", None, 2, hidden, JobLimits(), mount_env)
+    assert env["SANDBOX_HIDDEN_ROOTS"] == "/home/agent/.cr:/home/agent/avatar"  # 不带写死的 /self/.cr
+    assert "/self/diary" not in env["SANDBOX_READONLY_ROOTS"].split(":")
+    assert env["CR_SKILLS_DIR"] == "/home/agent/skills" and env["CR_TOOLS_DIR"] == "/opt/cr/tools"

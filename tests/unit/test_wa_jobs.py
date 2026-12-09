@@ -577,6 +577,7 @@ async def test_capabilities_report_terminal_jobs_and_limits(svc, monkeypatch):
     caps = service.capabilities()
     assert caps["terminal_jobs"] == 2
     assert caps["shell_env"] == 1   # 终端 execute 收按命令注入的 env（#117）
+    assert caps["mount_targets"] == 1   # acquire 的角色挂载项收 target（#124）
     assert caps["limits"]["jobs_wait_max"] == 7
     for key in ("job_ledger_retention", "job_log_retention", "job_max_lifetime", "max_live_jobs"):
         assert caps["limits"][key] == 0

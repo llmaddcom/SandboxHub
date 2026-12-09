@@ -571,3 +571,31 @@ async def test_proxy_forwards_job_control_endpoints_without_origin_tag(client, s
     args, kwargs = forwarded.await_args
     assert args[1] == path and "extra_headers" not in kwargs
     service.terminal_start.assert_not_called()
+
+
+async def test_acquire_v2_mount_target_passes_through(client, service, with_key):
+    body = {
+        "user_id": "u1", "role_id": "r1", "layout_version": 2,
+        "mounts": [
+            {"name": "self", "bucket": "b", "prefix": "roles/r1", "mode": "rw", "target": "/home/agent"},
+            {"name": "diary", "bucket": "b", "prefix": "roles/r1/diary", "mode": "ro"},
+        ],
+    }
+    async with client:
+        r = await client.post("/v2/work-areas/wa1/acquire", json=body, headers=HEADERS)
+    assert r.status_code == 200, r.text
+    spec = service.acquire.await_args.args[0]
+    assert [m.explicit_target for m in spec.mounts] == ["/home/agent", ""]
+    assert [m.target for m in spec.mounts] == ["/home/agent", "/self/diary"]
+
+
+@pytest.mark.parametrize("target", ["self", "/self/../etc", "/self/", "", "/"])
+async def test_acquire_v2_malformed_mount_target_is_invalid_mount(client, service, with_key, target):
+    body = {
+        "user_id": "u1", "role_id": "r1", "layout_version": 2,
+        "mounts": [{"name": "self", "bucket": "b", "prefix": "roles/r1", "mode": "rw", "target": target}],
+    }
+    async with client:
+        r = await client.post("/v2/work-areas/wa1/acquire", json=body, headers=HEADERS)
+    assert r.status_code == 400 and r.json()["detail"]["reason"] == "invalid_mount"
+    service.acquire.assert_not_called()

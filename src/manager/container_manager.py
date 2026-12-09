@@ -840,12 +840,15 @@ class ContainerManager:
         layout_version: int,
         hidden_roots: tuple[str, ...],
         jobs: JobLimits,
+        mount_env: Optional[dict[str, str]] = None,
     ) -> dict[str, str]:
         env = self._build_container_env(sandbox_type, extra_env)
         env.update(
             {
                 "SANDBOX_API_TOKEN": api_token,
                 **layouts.get(layout_version).env(),
+                # 按实际挂载位置推出的只读位置、保留目录、技能目录（请求带 target 时，#124）
+                **(mount_env or {}),
                 # 任务上限来自平台下发的电脑策略（0 = 不限）；排在调用方 env 之后，租户改不了
                 **jobs.env(),
             }
@@ -875,6 +878,7 @@ class ContainerManager:
         layout_version: int = 1,
         hidden_roots: tuple[str, ...] = (),
         tmp_bound: bool = False,
+        mount_env: Optional[dict[str, str]] = None,
     ) -> tuple[str, str, str]:
         image = settings.image_v2_for_type(sandbox_type)
         name = f"cr-wa-{sandbox_type}-{sandbox_id.removeprefix('sb_')}"
@@ -914,7 +918,7 @@ class ContainerManager:
             network=network,
             extra_hosts={"host.docker.internal": "host-gateway"},
             environment=self._build_wa_env(
-                sandbox_type, api_token, extra_env, layout_version, hidden_roots, limits.jobs
+                sandbox_type, api_token, extra_env, layout_version, hidden_roots, limits.jobs, mount_env
             ),
             labels=labels,
             mounts=mounts,
