@@ -450,6 +450,7 @@ def _managed(
         {
             "name": m.name, "bucket": m.bucket, "prefix": m.prefix, "mode": m.mode,
             **({"exclude": list(m.extra_exclude)} if m.extra_exclude else {}),
+            **({"target": m.explicit_target} if m.explicit_target else {}),
         }
         for m in mounts
     ]
@@ -1121,3 +1122,84 @@ def test_capabilities_report_computer_policy_and_protocol(env, monkeypatch):
     # 兼容块不再上报平台的事（旧后端缺键时用它自己的默认值）
     assert "idle_release_seconds" not in caps["limits"] and "soft_cap_bytes" not in caps["limits"]
     assert caps["limits"]["max_per_role"] == 0 and caps["limits"]["max_per_user"] == 0
+
+
+# ── 布局 v2：平台下发的挂载位置（#124）──────────────────────────────────────────
+
+SELF_AT = RoleMountSpec(
+    "self", "bkt", "roles/r1", "rw", layout_version=2, extra_exclude=("avatar/**",), explicit_target="/home/agent"
+)
+DIARY_AT = RoleMountSpec(
+    "diary", "bkt", "roles/r1/diary", "ro", layout_version=2, explicit_target="/home/agent/diary"
+)
+
+
+async def test_acquire_v2_without_target_keeps_default_creation_args(env):
+    service, manager, _, _ = env
+    await service.acquire(_v2spec(workspace_files=AGENTS))
+    kwargs = manager.run_wa_container.await_args.kwargs
+    assert "mount_env" not in kwargs and kwargs["hidden_roots"] == ("/self/.cr",)
+    assert all("target" not in m for m in kwargs["mount_layout"])
+
+
+async def test_acquire_v2_mount_targets_reach_binds_env_label_and_report(env):
+    service, manager, _, _ = env
+    # 请求里子挂载在前：bind 仍按父先子后排
+    instance, _ = await service.acquire(_v2spec(mounts=[DIARY_AT, SELF_AT], workspace_files=AGENTS))
+    kwargs = manager.run_wa_container.await_args.kwargs
+    binds = {b.target: b for b in kwargs["binds"]}
+    assert list(binds)[-2:] == ["/home/agent", "/home/agent/diary"]
+    assert "/self" not in binds and "/self/diary" not in binds
+    assert not binds["/home/agent"].read_only and binds["/home/agent/diary"].read_only
+    assert kwargs["hidden_roots"] == ("/home/agent/.cr", "/home/agent/avatar")
+    assert kwargs["mount_env"] == {
+        "SANDBOX_READONLY_ROOTS": "/mnt/drive:/opt/cr:/workspace/AGENTS.md:/home/agent/diary",
+        "SANDBOX_HIDDEN_ROOTS": "/home/agent/.cr:/home/agent/avatar",
+        "CR_SKILLS_DIR": "/home/agent/skills",
+    }
+    label = {m["name"]: m for m in kwargs["mount_layout"]}
+    assert label["self"]["target"] == "/home/agent" and label["diary"]["target"] == "/home/agent/diary"
+    targets = {m["target"]: m for m in service.effective_report(instance)["mounts"]}
+    assert targets["/home/agent"]["source"] == "role:self"
+    assert targets["/home/agent/diary"]["source"] == "role:diary"
+
+
+async def test_acquire_v2_rejects_reserved_mount_target(env):
+    service, manager, _, _ = env
+    bad = RoleMountSpec("self", "bkt", "roles/r1", "rw", layout_version=2, explicit_target="/workspace/self")
+    with pytest.raises(WorkAreaError) as err:
+        await service.acquire(_v2spec(mounts=[bad, DIARY]))
+    assert err.value.reason == "invalid_mount"
+    manager.run_wa_container.assert_not_awaited()
+
+
+async def test_mount_target_change_follows_shape_change_rule(env):
+    service, manager, _, _ = env
+    first, _ = await service.acquire(_v2spec(workspace_files=AGENTS))
+    # 同一组挂载（rclone key 不变）只换位置：忙则 409，空闲则重建
+    moved = [RoleMountSpec("self", "bkt", "roles/r1", "rw", layout_version=2, explicit_target="/home/agent"), DIARY]
+    assert tuple(sorted(m.key for m in moved)) == first.mount_keys
+    service.activity.return_value = {"known": True, "idle": False, "running_jobs": 1}
+    with pytest.raises(WorkAreaError) as err:
+        await service.acquire(_v2spec(mounts=moved, workspace_files=AGENTS))
+    assert err.value.status == 409 and err.value.reason == "instance_busy"
+    service.activity.return_value = {"known": True, "idle": True}
+    second, reused = await service.acquire(_v2spec(mounts=moved, workspace_files=AGENTS))
+    assert reused is False and second.sandbox_id != first.sandbox_id
+    assert [m.target for m in second.mounts] == ["/home/agent", "/self/diary"]
+    # 位置没变：复用
+    third, reused = await service.acquire(_v2spec(mounts=moved, workspace_files=AGENTS))
+    assert reused is True and third.sandbox_id == second.sandbox_id
+
+
+async def test_startup_adopts_v2_instance_with_mount_targets(env):
+    service, manager, sidecar, _ = env
+    sidecar.mounted[SELF_AT.key] = True
+    sidecar.mounted[DIARY_AT.key] = True
+    v2 = _managed("sb_at", "wa1", mounts=(SELF_AT, DIARY_AT))
+    v2.labels[LAYOUT_VERSION_LABEL] = "2"
+    manager.list_managed.return_value = [v2]
+    await service.startup()
+    adopted = service.registry.get("sb_at")
+    assert adopted is not None and adopted.mounts == (SELF_AT, DIARY_AT)
+    assert [m.target for m in adopted.mounts] == ["/home/agent", "/home/agent/diary"]
