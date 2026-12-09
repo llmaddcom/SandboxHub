@@ -1,6 +1,6 @@
 # SandboxHub
 
-一个自托管的沙盒编排服务，为 LLM/VLM Agent 管理隔离的 Docker 容器。架构灵感来源于 [Anthropic Claude Computer Use 演示](https://github.com/anthropics/claude-quickstarts/tree/main/computer-use-demo)，在其基础上新增了预热池编排层、多沙盒管理和实时终端流式输出。
+SandboxHub 在一个仓库里有两层：**容器 app** 是给 LLM/VLM Agent 用的「电脑代理」（任务式终端、stdio 长驻进程、分页 view、容错 replace、活性查询）；**编排层**把它跑在隔离的 Docker 容器里。容器 app 是要带得走的部分，目标是能跑在任意编排上。本仓的编排层是它的参考编排，目前仍带 createrole 的产品知识（见[定位](#定位)）。镜像设计参考 [Anthropic Claude Computer Use 演示](https://github.com/anthropics/claude-quickstarts/tree/main/computer-use-demo)。
 
 > English documentation: [README.md](./README.md)
 
@@ -8,11 +8,15 @@
 
 ## 概述
 
-SandboxHub 包含两个组件，共同维护在本 monorepo 中：
-
-| 组件 | 路径 | 职责 |
+| 层 | 路径 | 职责 |
 |------|------|------|
-| **编排层** | `src/` | 管理容器生命周期 — 预热池、acquire/release、HTTP 代理 |
+| **容器 app**（电脑代理） | `images/ubuntu/app/` | 容器内的 HTTP 服务：任务式终端、长驻进程（`/api/procs`）、分页 view、多级容错 replace（`tools/matcher.py`）、活性查询（`/api/terminal/activity`）；desktop profile 另有屏幕、鼠标、键盘、浏览器 |
+| **编排层** | `src/` | 生命周期、卷、网络、配额：acquire/release、HTTP 代理、对账、工作区 |
+
+容器 app 随两个镜像发布：
+
+| 镜像 | 路径 | 内容 |
+|------|------|------|
 | **Ubuntu 镜像** | `images/ubuntu/` | Ubuntu 22.04 沙盒 — 虚拟桌面、FastAPI 工具接口、MCP 服务 |
 | **Code 镜像** | `images/code/` | 无 GUI 轻量沙盒 — Python + Node 工具链、开发/办公库、playwright headless chromium，仅终端/文件/系统/进程接口，秒级冷启动 |
 
@@ -26,6 +30,22 @@ SandboxHub :8088  ─── 预热池 ──→  Ubuntu 容器
     ▼                                   ├─ noVNC    :6080  (网页桌面)
   响应                                  └─ VNC      :5900
 ```
+
+### 定位
+
+- **容器 app 是差异化能力。** 它不认识谁在编排它，目标是能跑在任意编排上：本仓的 `src/`、OpenSandbox、Kubernetes、用户自己的设备。它对编排层的要求（环境变量、每实例 token、任务来源头、端口、卷）和对外接口清单见 [images/ubuntu/CONTRACT.md](images/ubuntu/CONTRACT.md)。
+- **编排层只该管生命周期、卷、网络、配额**，不该认识产品的目录布局和业务身份。现状是它仍然认识，这是已知欠账，按下表逐项迁走：
+
+| 仍留在本仓的产品知识 | 去向 |
+| --- | --- |
+| 编排层写死角色挂载位置 | [#124](https://github.com/llmaddcom/SandboxHub/issues/124)（进行中：acquire 挂载项带 `target`，capabilities 报 `mount_targets`） |
+| 其余布局：`/mnt/drive`、`/opt/cr`、工作区只读文件名、`CR_*` env | [#126](https://github.com/llmaddcom/SandboxHub/issues/126)（规划） |
+| 业务身份：`user_id` / `role_id` / `session_id` / `turn_id`、按角色与按用户的配额、任务来源头的字段 | [#127](https://github.com/llmaddcom/SandboxHub/issues/127)（规划） |
+| 直连平台存储（编排层持有 `MINIO_*` 凭据） | [#128](https://github.com/llmaddcom/SandboxHub/issues/128)（规划，依赖 [#39](https://github.com/llmaddcom/SandboxHub/issues/39)） |
+| 镜像里的产品件 | [#46](https://github.com/llmaddcom/SandboxHub/issues/46)（已关闭）、[#65](https://github.com/llmaddcom/SandboxHub/issues/65) |
+| 迁移遗留：`/v1/sandboxes/*`、`/v2/admin/files-cutover`、`/v2/admin/drain` | [#129](https://github.com/llmaddcom/SandboxHub/issues/129)（规划） |
+
+定稿记录在 [#118](https://github.com/llmaddcom/SandboxHub/issues/118)。后端侧对应 [llmaddcom/createrole_com_api#1322](https://github.com/llmaddcom/createrole_com_api/issues/1322) 与其 ADR 0055（电脑后端契约）。
 
 ### 与 Claude Computer Use 的关系
 

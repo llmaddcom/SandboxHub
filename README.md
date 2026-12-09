@@ -1,6 +1,6 @@
 # SandboxHub
 
-A self-hosted sandbox orchestration service that manages isolated Docker containers for LLM/VLM agents. Built on the architecture patterns of [Anthropic's Claude Computer Use demo](https://github.com/anthropics/claude-quickstarts/tree/main/computer-use-demo), extended with a warm-pool orchestration layer, multi-sandbox management, and real-time terminal streaming.
+SandboxHub is two layers in one repo: a **container app** that acts as a computer agent for LLM/VLM agents (job-based terminal, long-lived stdio processes, paged file view, fault-tolerant replace, activity query), and an **orchestrator** that runs it in isolated Docker containers. The container app is the part meant to travel: it should run under any orchestrator. The orchestrator here is its reference orchestrator and still carries createrole product knowledge (see [Positioning](#positioning)). The image design follows [Anthropic's Claude Computer Use demo](https://github.com/anthropics/claude-quickstarts/tree/main/computer-use-demo).
 
 > 中文文档：[README_CN.md](./README_CN.md)
 
@@ -8,11 +8,15 @@ A self-hosted sandbox orchestration service that manages isolated Docker contain
 
 ## Overview
 
-SandboxHub has two components that live in this monorepo:
-
-| Component | Path | Role |
+| Layer | Path | Role |
 |-----------|------|------|
-| **Orchestrator** | `src/` | Manages container lifecycle — warm pool, acquire/release, HTTP proxy |
+| **Container app** (the computer agent) | `images/ubuntu/app/` | HTTP service inside the container: job-based terminal, long-lived processes (`/api/procs`), paged view, multi-level tolerant replace (`tools/matcher.py`), activity query (`/api/terminal/activity`); desktop profile adds screen, mouse, keyboard, browser |
+| **Orchestrator** | `src/` | Lifecycle, volumes, network, quota: acquire/release, HTTP proxy, reconciler, work areas |
+
+The container app ships in two images:
+
+| Image | Path | Contents |
+|-----------|------|------|
 | **Ubuntu Image** | `images/ubuntu/` | Ubuntu 22.04 sandbox — virtual desktop, FastAPI tool API, MCP server |
 | **Code Image** | `images/code/` | Headless lightweight sandbox — Python + Node toolchain, dev/office libs, playwright headless chromium, terminal/file/system/process API only (no GUI), sub-second cold start |
 
@@ -26,6 +30,22 @@ SandboxHub :8088  ─── warm pool ──→  Ubuntu Container
     ▼                                   ├─ noVNC    :6080  (web desktop)
   response                              └─ VNC      :5900
 ```
+
+### Positioning
+
+- **The container app is the differentiated part.** It does not know who orchestrates it. The target is that it runs on any orchestrator: this repo's `src/`, OpenSandbox, Kubernetes, or a user's own device. What it needs from an orchestrator (env vars, per-instance token, job-origin header, ports, volumes) and the API it exposes are listed in [images/ubuntu/CONTRACT.md](images/ubuntu/CONTRACT.md).
+- **The orchestrator should only manage lifecycle, volumes, network and quota.** It should not know a product's directory layout or business identities. Today it still does. This is known debt, moved out item by item:
+
+| Product knowledge still in this repo | Where it goes |
+| --- | --- |
+| Role mount targets hard-coded in the orchestrator | [#124](https://github.com/llmaddcom/SandboxHub/issues/124) (in progress: acquire mounts carry `target`, capabilities report `mount_targets`) |
+| The rest of the layout: `/mnt/drive`, `/opt/cr`, read-only workspace file names, `CR_*` env | [#126](https://github.com/llmaddcom/SandboxHub/issues/126) (planned) |
+| Business identities: `user_id` / `role_id` / `session_id` / `turn_id`, per-role and per-user quota, the job-origin header fields | [#127](https://github.com/llmaddcom/SandboxHub/issues/127) (planned) |
+| Direct access to platform storage (the orchestrator holds `MINIO_*` credentials) | [#128](https://github.com/llmaddcom/SandboxHub/issues/128) (planned, depends on [#39](https://github.com/llmaddcom/SandboxHub/issues/39)) |
+| Product files baked into the images | [#46](https://github.com/llmaddcom/SandboxHub/issues/46) (closed), [#65](https://github.com/llmaddcom/SandboxHub/issues/65) |
+| Migration leftovers: `/v1/sandboxes/*`, `/v2/admin/files-cutover`, `/v2/admin/drain` | [#129](https://github.com/llmaddcom/SandboxHub/issues/129) (planned) |
+
+The decision is recorded in [#118](https://github.com/llmaddcom/SandboxHub/issues/118). The backend side is [llmaddcom/createrole_com_api#1322](https://github.com/llmaddcom/createrole_com_api/issues/1322) and its ADR 0055 (computer backend contract).
 
 ### Relation to Claude Computer Use
 
