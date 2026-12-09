@@ -36,7 +36,7 @@ from src.manager.fs_sidecar import FsOpError
 from src.manager.wa_instances import LAYOUT_VERSION, AcquireSpec, WorkAreaError, WorkAreaService
 from src.manager.work_areas import TmpPolicy
 from src.manager.wa_jobs import TERMINAL_START_PATHS, iso_utc
-from src.models import InputFileSpec, RoleMountSpec, normalize_self_exclude
+from src.models import InputFileSpec, RoleMountSpec, normalize_mount_target, normalize_self_exclude
 from src.proxy.forwarder import forward
 from src.routers import sandboxes as v1
 
@@ -109,6 +109,8 @@ class RoleMountModel(BaseModel):
     mode: Literal["ro", "rw"] = "ro"
     # 只对布局 v2 的 self 有效：相对 /self 根的目录子树，如 ``avatar/**``（#73）
     exclude: Optional[list[str]] = None
+    # 布局 v2：容器内的挂载位置（规范化的绝对路径）；不给按挂载名取默认位置（#124）
+    target: Optional[str] = None
 
 
 class InputFileModel(BaseModel):
@@ -253,6 +255,7 @@ async def acquire(work_area_id: str, req: AcquireV2Request):
                 mode=m.mode,
                 layout_version=layout.version,
                 extra_exclude=normalize_self_exclude(m.exclude),
+                explicit_target=normalize_mount_target(m.target),
             )
             for m in req.mounts
         ]

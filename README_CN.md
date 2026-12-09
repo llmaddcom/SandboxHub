@@ -460,6 +460,7 @@ Ubuntu 容器对外暴露 40+ REST 接口和 30+ MCP 工具，主要分类：
 - 工作区软上限与空闲回收归平台；`/usage` 只报用量。
 - 容器时区：v2 acquire 的 `env` 在新建实例的容器时注入，复用实例时忽略。createrole 以 `{"TZ": "<IANA 名>"}` 下发用户时区；镜像里写死的 `TZ=Asia/Shanghai` 只在没下发 `TZ` 时生效。
 - `GET /v2/capabilities` 上报 `computer_policy: 1` 与 `protocol`（终端等待 120 秒、超时 300 秒、输出首尾各 25600 字节，procs 读取等待与字节上限，`/jobs` 长轮询上限，view 页长 256..1000000，context 64 个文件 / 单个 1 MiB，workspace 文件 1 MiB，文件列表上限、指纹批量 128、self 排除 16）。声明在 `src/protocol.py`，容器侧的值由 `tests/unit/test_protocol.py` 与 `images/ubuntu/app` 逐项对比。等待类超出会被截断，其余超出即拒绝。旧后端仍可读 `limits` 兼容块（不下发时的实际值，全 0）。
+- `GET /v2/capabilities` 上报 `mount_targets: 1`：v2 acquire 的每个角色挂载项可带 `"target": "/绝对路径"`，即平台指定的容器内挂载位置（只在 `mount_targets >= 1` 时才发；不带则沿用默认的 `/self`、`/self/diary`）。须是规范化的绝对路径（每段只含 `[A-Za-z0-9._-]`，不含 `.`、`..`，没有多余或结尾的 `/`，不超过 255 字符）；不得落在 `/workspace`、`/mnt/drive`、`/opt/cr`、`/tmp` 之内或盖住它们，不得落在容器系统目录（`/proc`、`/sys`、`/dev`、`/etc`、`/usr`、`/bin`、`/sbin`、`/lib`、`/lib64`、`/boot`、`/run`、`/var`、`/root`）之内；挂载之间可以父子叠加，不能相同；布局 v1 不收。不合规回 400 `invalid_mount`。只要有挂载带了 `target`，`SANDBOX_READONLY_ROOTS`、`SANDBOX_HIDDEN_ROOTS`（`self` 位置下的各排除目录）与 `CR_SKILLS_DIR`（`<self 位置>/skills`）就按实际位置给出；`target` 变了按挂载变化处理，重建实例。
 
 ---
 

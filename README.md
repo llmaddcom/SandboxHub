@@ -723,6 +723,8 @@ to `SANDBOX_HIDDEN_ROOTS` (the file API refuses writes there like under `/self/.
 reports the full rule list as the `exclude` of `self` in the effective report. A different
 list means a different mount, so the instance is rebuilt like any other mount change.
 
+Each mount may also carry `"target": "/abs/path"`, the in-container location chosen by the platform (send it only when `GET /v2/capabilities` reports `mount_targets >= 1`; omitted = the defaults above, `/self` and `/self/diary`). It must be a normalized absolute path (segments of `[A-Za-z0-9._-]`, no `.`/`..`, no trailing or doubled `/`, ≤ 255 chars), must not lie inside or cover `/workspace`, `/mnt/drive`, `/opt/cr`, `/tmp`, must not lie inside a container system directory (`/proc`, `/sys`, `/dev`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/boot`, `/run`, `/var`, `/root`), and two mounts may nest but not share a location; layout v1 does not accept it. Violations → 400 `invalid_mount`. With any `target` present, `SANDBOX_READONLY_ROOTS`, `SANDBOX_HIDDEN_ROOTS` (each excluded directory under the `self` target) and `CR_SKILLS_DIR` (`<self target>/skills`) follow the actual locations; a changed `target` rebuilds the instance like any other mount change.
+
 `env` on a v2 acquire is injected when the instance's container is created and ignored when an
 instance is reused. createrole sends the user's time zone as `{"TZ": "<IANA name>"}` this way; the
 images' baked-in `TZ=Asia/Shanghai` only applies when no `TZ` is sent.
@@ -777,7 +779,7 @@ acquire fails or is cancelled, references acquired by that operation are release
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /v2/capabilities?refresh=true` | Refresh isolation checks and return ready image types, per-type `procs` / `engines`, `shell_env`, `computer_policy` and `protocol` |
+| `GET /v2/capabilities?refresh=true` | Refresh isolation checks and return ready image types, per-type `procs` / `engines`, `shell_env`, `mount_targets`, `computer_policy` and `protocol` |
 | `POST /v2/work-areas/{id}/acquire` | Allocate/reuse an instance; optional inputs and context replace views; computer policy in `limits` / `jobs` / `quota`, echoed as `effective_limits` |
 | `GET /v2/sandboxes` | Registered instances with owner/work/session/turn metadata |
 | `PUT /v2/sandboxes/{id}/inputs` | Update live inputs in place; removed grants disappear immediately |

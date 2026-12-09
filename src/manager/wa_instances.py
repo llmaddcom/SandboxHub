@@ -62,6 +62,7 @@ from src.models import (
     RoleMountSpec,
     SandboxType,
     WorkAreaInstance,
+    normalize_mount_target,
     normalize_self_exclude,
 )
 from src.proxy.forwarder import SANDBOX_TOKEN_HEADER, close_client
@@ -74,6 +75,8 @@ TERMINAL_JOBS_VERSION = 2
 # 按命令注入环境变量的契约代次，经 ``shell_env`` 上报（SandboxHub#117；与电脑端 hello 能力位同名同义）：
 # 1 = 终端 execute / execute/stream 收 ``env``，只对这条命令生效，不进会话环境、命令行与作业记录
 SHELL_ENV_VERSION = 1
+# 挂载位置契约代次，经 ``mount_targets`` 上报（SandboxHub#124）：1 = acquire 的角色挂载项收 ``target``
+MOUNT_TARGETS_VERSION = 1
 # 电脑策略契约代次，经 ``computer_policy`` 上报（SandboxHub#111）：1 = 认识 acquire 的 limits.shm_mb、
 # jobs、quota，并回显 effective_limits
 COMPUTER_POLICY_VERSION = 1
@@ -138,6 +141,7 @@ def validate_spec(spec: AcquireSpec) -> None:
         raise WorkAreaError(400, "layout_version_unsupported", str(exc)) from exc
     allowed = layout.role_names
     names: set[str] = set()
+    targets: set[str] = set()
     for mount in spec.mounts:
         if not valid_mount_name(mount.name) or mount.name in names:
             raise WorkAreaError(
@@ -180,6 +184,27 @@ def validate_spec(spec: AcquireSpec) -> None:
             raise WorkAreaError(400, "invalid_mount", str(exc)) from exc
         if normalized != tuple(mount.extra_exclude):
             raise WorkAreaError(400, "invalid_mount", "exclude 须是规整后的相对路径（内部错误）")
+        if mount.explicit_target:
+            if layout.version < 2:
+                raise WorkAreaError(
+                    400, "invalid_mount", f"target 只在布局 v2 可用：{mount.name!r}"
+                )
+            try:
+                normalize_mount_target(mount.explicit_target)
+            except ValueError as exc:
+                raise WorkAreaError(400, "invalid_mount", str(exc)) from exc
+            reserved = layout.reserved_root(mount.explicit_target)
+            if reserved is not None:
+                raise WorkAreaError(
+                    400,
+                    "invalid_mount",
+                    f"target 与保留位置 {reserved} 冲突：{mount.explicit_target}",
+                )
+        if mount.target in targets:
+            raise WorkAreaError(
+                400, "invalid_mount", f"角色目录的挂载位置重复：{mount.target}"
+            )
+        targets.add(mount.target)
         names.add(mount.name)
     if spec.workspace_files is not None:
         if layout.version < 2:
@@ -264,6 +289,7 @@ class WorkAreaService:
                     mode=m["mode"],
                     layout_version=version,
                     extra_exclude=normalize_self_exclude(m.get("exclude") or []),
+                    explicit_target=normalize_mount_target(m.get("target")),
                 )
                 for m in layout
             )
@@ -362,6 +388,8 @@ class WorkAreaService:
                 "terminal_jobs": TERMINAL_JOBS_VERSION,
                 # 按命令注入环境变量的契约代次（SandboxHub#117）：1 = 终端 execute 收 env
                 "shell_env": SHELL_ENV_VERSION,
+                # 挂载位置契约代次（SandboxHub#124）：1 = acquire 的角色挂载项收 target
+                "mount_targets": MOUNT_TARGETS_VERSION,
                 # 电脑策略契约代次（SandboxHub#111）：acquire 收 limits/jobs/quota，回显 effective_limits
                 "computer_policy": COMPUTER_POLICY_VERSION,
                 # 协议上限：后端读它，不抄（src/protocol.py）
@@ -598,7 +626,8 @@ class WorkAreaService:
             existing.layout_version == spec.layout_version
             and existing.sandbox_type == spec.sandbox_type
             and existing.mount_keys == tuple(sorted(m.key for m in spec.mounts))
-            and {m.target for m in existing.mounts} == {m.target for m in spec.mounts}
+            and {(m.name, m.target) for m in existing.mounts}
+            == {(m.name, m.target) for m in spec.mounts}
         )
         if healthy and same_shape and existing.limits != wanted:
             activity = await self.activity(existing)
@@ -738,7 +767,7 @@ class WorkAreaService:
                     m.mode == "ro",
                     "rslave",
                 )
-                # self 先于叠在其上的 diary
+                # 父目录先于叠在其上的子挂载（默认位置下即 self 先于 diary）
                 for m in sorted(instance.mounts, key=lambda m: m.target.count("/"))
             ],
         ]
@@ -749,12 +778,14 @@ class WorkAreaService:
                 "prefix": m.prefix,
                 "mode": m.mode,
                 **({"exclude": list(m.extra_exclude)} if m.extra_exclude else {}),
+                **({"target": m.explicit_target} if m.explicit_target else {}),
             }
             for m in instance.mounts
         ]
         hidden_roots = tuple(
             dict.fromkeys(d for m in instance.mounts for d in m.hidden_dirs)
         )
+        mount_env = layout.mount_env(instance.mounts)
         info = await self._manager.run_wa_container(
             sandbox_id=instance.sandbox_id,
             work_area_id=instance.work_area_id,
@@ -765,6 +796,8 @@ class WorkAreaService:
             api_token=instance.api_token,
             binds=binds,
             mount_layout=mount_layout,
+            # 只有带 target 的请求才传：没带的走布局默认环境，创建参数与以前逐项相同
+            **({"mount_env": mount_env} if mount_env is not None else {}),
             tmp_bound=instance.tmp_bound,
             extra_env=spec.env or None,
             network=settings.wa_network_for_mode(spec.network_mode),
