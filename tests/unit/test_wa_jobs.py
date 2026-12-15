@@ -361,13 +361,14 @@ async def test_files_listing_reports_observed_at_taken_before_listing(client, ro
     seen = {}
 
     async def list_files(work_area_id, root, max_files):
+        assert root == "work"
         seen["during"] = time.time()
         return {"files": [], "truncated": False}
 
     router_service.work_areas.list_files = list_files
     before = time.time()
     async with client:
-        r = await client.get("/v2/work-areas/wa1/files?root=deliverables", headers=HEADERS)
+        r = await client.get("/v2/work-areas/wa1/files", headers=HEADERS)
     body = r.json()
     assert r.status_code == 200 and body["files"] == [] and ISO_Z.match(body["observed_at"])
     assert iso_utc(before) <= body["observed_at"] <= iso_utc(seen["during"])

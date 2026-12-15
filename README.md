@@ -673,15 +673,15 @@ docker run -d --name sandbox --shm-size=2g \
 ## Work-area v2 (ADR 0025)
 
 v2 allocates compute by `work_area_id`. A work area persists independently of its
-container; releasing a container preserves `work/` and `deliverables/`. The v1
+container. Releasing a container preserves `work/`. The v1
 examples above describe the legacy protocol, available until the file-space cutover.
 
 The host owns privileged rclone mounts through the `cr-fs` sidecar. Tenant
 containers receive no storage credentials, FUSE device or mount capability. The
 directory layout depends on `layout_version` (below). In v1 the `/workspace` root is a
 read-only skeleton mounted before its children and cwd is `/workspace/work`; in v2 the work
-area itself is `/workspace`. Input and context views are read-only, work and deliverables
-are writable, and each role directory has the requested access mode. Every acquire
+area itself is `/workspace`. Input and context views are read-only. The work directory is
+writable and each role directory has the requested access mode. Every acquire
 returns the effective layout, mounts, policy and isolation report. A failed self-test
 rejects allocation without falling back to v1.
 
@@ -696,7 +696,6 @@ its legacy `layout_version` field stays `1` so backends that only know v1 keep w
 | --- | --- | --- | --- |
 | `/workspace` (read-only skeleton) | `/workspace` | v1 ro / v2 rw | v2: the work area's `work/` |
 | `/workspace/work` (cwd) | `/workspace` (cwd) | rw | work area `work/` (same data, so a v1 work area opens unchanged under v2) |
-| `/workspace/deliverables` | `/workspace/deliverables` | rw | work area `deliverables/`, read at archive points |
 | — | `/workspace/AGENTS.md` | ro | `workspace_files` (single-file bind) |
 | `/workspace/inputs` | `/mnt/drive` | ro | granted user files (hard-link view) |
 | `/workspace/context` | `/opt/cr` | ro | generated platform files, nested paths allowed |
@@ -735,10 +734,15 @@ v2 accepts only the role mounts `self` (prefix exactly the role root) and `diary
 empty `CLAUDE.md` left in `work/` by earlier single-file binds is removed before the instance starts. The files are bound before the instance starts (empty when not given) and are
 rewritten in place, so `PUT /v2/sandboxes/{id}/context` with `{"workspace_files": {...}}`
 (alone or next to `files`) is visible immediately. A tenant entry that would block one of
-these mount points inside `work/` (a symlink, a directory named `AGENTS.md`, a file named
-`deliverables`) is renamed to `<name>.moved-<epoch>` before the instance starts; a regular
+these mount points inside `work/`, such as a symlink or directory named `AGENTS.md`,
+is renamed to `<name>.moved-<epoch>` before the instance starts. A regular
 `work/AGENTS.md` is only hidden while v2 instances run. The effective report lists the v2
 mounts, the `exclude` of `self`, and `workspace_files.files` (the names with content).
+
+**Workspace files.** The platform can read a file by its relative path anywhere
+under `work/`. No output folder is pre-created, mounted separately or hidden
+from the file listing. Files in the read-only drive view remain independent.
+The list, content and checksum endpoints default to `work` and also accept `tmp`.
 
 **Persistent `/tmp` (v2).** When the acquire request carries
 `"tmp": {"clear_on_release": true, "outputs_keep_seconds": 0}`, the instance's `/tmp` is a
@@ -790,11 +794,11 @@ acquire fails or is cancelled, references acquired by that operation are release
 | `/v2/sandboxes/{id}/proxy/{path}` | Forward tool requests with the instance's API token |
 | `POST /v2/sandboxes/policy/apply` | Broadcast effective network policy to registered v2 instances |
 | `GET /v2/work-areas/{id}/usage` | Usage (`bytes`, `files`); the soft cap is enforced by the platform |
-| `GET /v2/work-areas/{id}/files?root=deliverables` | `root` is `work`, `deliverables` or `tmp`. Bounded listing, reporting truncated or skipped entries; `observed_at` is the Hub clock taken before listing |
+| `GET /v2/work-areas/{id}/files?root=work` | `root` is `work` (default) or `tmp`. The listing reports truncated or skipped entries. `observed_at` is the Hub clock taken before listing |
 | `GET /v2/work-areas/{id}/jobs` | Origin `(session_id, turn_id)` and start/end time of terminal jobs; `known=false` when completeness cannot be guaranteed |
-| `GET /v2/work-areas/{id}/files/content?root=deliverables&path=...` | Host snapshot, refusing symlinks and path escape |
+| `GET /v2/work-areas/{id}/files/content?root=work&path=...` | Host snapshot, refusing symlinks and path escape |
 | `POST /v2/work-areas/{id}/files/checksums?root=work` | SHA-256 and stability for 1–128 paths (`{"paths": [...]}`); missing files reported individually, symlinks refused |
-| `POST /v2/work-areas/{id}/import?root=work` | Safe tar import for migration |
+| `POST /v2/work-areas/{id}/import?root=work` | Safe tar import into `work` only |
 | `DELETE /v2/work-areas/{id}?force=true` | Explicit removal; the platform must complete archiving first |
 | `GET/POST /v2/admin/drain` | Inspect/pause v1 acquisition and warm pool, wait for old jobs and drain |
 | `POST /v2/admin/files-cutover` | After drain, persist v2-only state and remove MinIO gateway forwarding |
