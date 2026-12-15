@@ -449,7 +449,6 @@ class WorkAreaService:
         if layout.version >= 2:
             base_mounts = [
                 {"target": "/workspace", "mode": "rw", "source": "work_area"},
-                {"target": "/workspace/deliverables", "mode": "rw", "source": "work_area"},
                 *[
                     {"target": f"/workspace/{name}", "mode": "ro", "source": "workspace_files"}
                     for name in layouts.WORKSPACE_FILES
@@ -466,7 +465,6 @@ class WorkAreaService:
             base_mounts = [
                 {"target": "/workspace", "mode": "ro", "source": "platform"},
                 {"target": "/workspace/work", "mode": "rw", "source": "work_area"},
-                {"target": "/workspace/deliverables", "mode": "rw", "source": "work_area"},
                 {"target": layout.inputs_target, "mode": "ro", "source": "inputs"},
                 {"target": layout.context_target, "mode": "ro", "source": "context"},
             ]
@@ -716,7 +714,7 @@ class WorkAreaService:
             spec.context or {},
             spec.workspace_files if layout.version >= 2 else None,
         )
-        sources = self.work_areas.bind_sources(instance.work_area_id)
+        work = self.work_areas.work_dir(instance.work_area_id)
         tmp_binds: list[Bind] = []
         if spec.tmp is not None and layout.version >= 2:
             await self.work_areas.ensure_tmp(instance.work_area_id)
@@ -730,8 +728,7 @@ class WorkAreaService:
         if layout.version >= 2:
             # 父目录先于子挂载（Docker 按目标路径深度排序，这里也按顺序列出）
             base_binds = [
-                Bind(str(sources["work"]), "/workspace", False),
-                Bind(str(sources["deliverables"]), "/workspace/deliverables", False),
+                Bind(str(work), "/workspace", False),
                 *[
                     Bind(
                         str(self.dirs.workspace_file(instance.sandbox_id, name)),
@@ -744,8 +741,7 @@ class WorkAreaService:
         else:
             base_binds = [
                 Bind(str(self.dirs.root_dir(instance.sandbox_id)), "/workspace", True),
-                Bind(str(sources["work"]), "/workspace/work", False),
-                Bind(str(sources["deliverables"]), "/workspace/deliverables", False),
+                Bind(str(work), "/workspace/work", False),
             ]
         binds = [
             *base_binds,

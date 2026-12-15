@@ -6,7 +6,6 @@ v2 实例的目录布局（ADR 0025；布局 v2 见 #71 / createrole_com_api#433
 v1（``/workspace`` 只读骨架）::
 
     /workspace/work           rw  工作区（cwd）
-    /workspace/deliverables   rw  交付目录
     /workspace/inputs         ro  授权文件（硬链接视图）
     /workspace/context        ro  平台说明文档
     /workspace/role/<name>    ro|rw  角色空间目录
@@ -14,7 +13,6 @@ v1（``/workspace`` 只读骨架）::
 v2（借 Linux 目录约定，用根目录区分归属）::
 
     /workspace                rw  工作区（cwd；宿主 work/ 目录，与 v1 的 /workspace/work 同一份数据）
-    /workspace/deliverables   rw  交付目录（宿主 deliverables/，归档点读取，规则不变）
     /workspace/AGENTS.md      ro  平台写的盘说明书（workspace_files，单文件只读 bind）
     /self                     ro|rw  角色空间根（rclone 排除 .cr/）
     /self/diary               ro  日记（叠在 /self 之上的只读挂载）
@@ -24,7 +22,7 @@ v2（借 Linux 目录约定，用根目录区分归属）::
     /tmp                      rw  请求带 tmp 规则时是工作区的宿主目录 tmp/（实例回收后仍可列举、读取，
                                   按规则清理）；不带时是容器临时层，实例回收即清
 
-v2 的工作区仍是宿主 ``work-areas/<id>/{work,deliverables}``：容器视图里工作区卷就是
+v2 的工作区仍是宿主 ``work-areas/<id>/work``：容器视图里工作区卷就是
 ``/workspace``，归档、导入、统计的 ``root`` 语义与 v1 相同，已有工作区不需要搬迁。
 """
 from __future__ import annotations

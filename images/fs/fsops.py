@@ -4,7 +4,7 @@
 工作区目录由租户容器以 root 写入，Hub 进程（普通用户）可能无权读取或删除，
 因此读取、统计、导入、删除都在 cr-fs 内完成。
 
-所有路径限定在 ``$CRFS_ROOT/work-areas/<work_area_id>/<root>/`` 之下（``root`` 为 work、deliverables，
+所有路径限定在 ``$CRFS_ROOT/work-areas/<work_area_id>/<root>/`` 之下（``root`` 为 work，
 只读命令另接受 tmp：实例 ``/tmp`` 的宿主目录）；逐级以
 ``O_NOFOLLOW`` 相对目录 fd 打开（遍历用 ``os.fwalk``），不跟随租户写入的软链接（软链接可能
 指向其他工作区）。租户实例可能同时在写，先检查后操作的路径字符串会被换成软链接，故一律不用。
@@ -29,10 +29,10 @@ import threading
 import time
 
 CRFS_ROOT = os.environ.get("CRFS_ROOT", "/srv")
-WORK_AREA_ROOTS = ("work", "deliverables")
+WORK_ROOT = "work"
 # 实例 /tmp 的宿主目录：只读命令（list / stat / read / checksums）可用，不接受导入。
 TMP_ROOT = "tmp"
-READ_ROOTS = (*WORK_AREA_ROOTS, TMP_ROOT)
+READ_ROOTS = (WORK_ROOT, TMP_ROOT)
 # 超长工具结果全文所在的子目录：清空临时文件时保留，按保留时长单独清理。
 TMP_OUTPUTS = "outputs"
 # 上一个实例留下的运行时文件（任务日志、进程目录、引擎主目录、tmux 与 X 的套接字和锁）：
@@ -265,8 +265,7 @@ def read_file(work_area_id: str, root: str, relpath: str, out, err) -> None:
 
 def make_work_area(work_area_id: str) -> dict:
     base = work_area_dir(work_area_id)
-    for root in WORK_AREA_ROOTS:
-        os.makedirs(os.path.join(base, root), mode=0o755, exist_ok=True)
+    os.makedirs(os.path.join(base, WORK_ROOT), mode=0o755, exist_ok=True)
     return {"path": base}
 
 
@@ -396,7 +395,7 @@ def import_tar(work_area_id: str, root: str, tar_path: str) -> dict:
     staging = os.path.join(CRFS_ROOT, "staging") + os.sep
     if not os.path.realpath(tar_path).startswith(staging):
         raise OpError(EXIT_INVALID, f"tar 须位于 {staging}")
-    dest = _root_dir(work_area_id, root, roots=WORK_AREA_ROOTS)
+    dest = _root_dir(work_area_id, root, roots=(WORK_ROOT,))
     os.makedirs(dest, mode=0o755, exist_ok=True)
     count = 0
     total = 0
