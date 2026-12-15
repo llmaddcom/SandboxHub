@@ -422,7 +422,7 @@ async def usage(work_area_id: str, fresh: bool = False):
 @router.get("/work-areas/{work_area_id}/files", dependencies=_auth)
 async def list_files(
     work_area_id: str,
-    root: Literal["work", "deliverables", "tmp"] = "deliverables",
+    root: Literal["work", "tmp"] = "work",
     max_files: Optional[int] = Query(default=None, ge=1),
 ):
     """``observed_at``：开始列举前取的 Hub 时钟，与 ``/jobs`` 的时间同源可比。"""
@@ -462,7 +462,7 @@ async def list_jobs(
 async def file_content(
     work_area_id: str,
     path: str,
-    root: Literal["work", "deliverables", "tmp"] = "deliverables",
+    root: Literal["work", "tmp"] = "work",
 ):
     """文件内容 + 头 ``X-File-Size`` / ``X-File-Mtime-Ns`` / ``X-File-Sha256`` / ``X-File-Stable``
     （读取前后 size、mtime 不变为 1）。归档点据此判定稳定性。"""
@@ -487,7 +487,7 @@ async def file_content(
 
 @router.post("/work-areas/{work_area_id}/import", dependencies=_auth)
 async def import_files(
-    work_area_id: str, request: Request, root: Literal["work", "deliverables"] = "work"
+    work_area_id: str, request: Request, root: Literal["work"] = "work"
 ):
     """请求体为 tar 流（application/x-tar）；只接受普通文件与目录。"""
     service = _svc()
@@ -505,7 +505,7 @@ async def import_files(
 @router.post("/work-areas/{work_area_id}/files/checksums", dependencies=_auth)
 async def file_checksums(
     work_area_id: str, payload: ChecksumsRequest,
-    root: Literal["work", "deliverables", "tmp"] = "work",
+    root: Literal["work", "tmp"] = "work",
 ):
     """按显式路径批量核对指纹；保留普通文件、稳定性和路径隔离检查。"""
     try:

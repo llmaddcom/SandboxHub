@@ -104,10 +104,27 @@ def test_read_refuses_fifo_without_blocking(root):
     assert ei.value.code == fsops.EXIT_NOT_REGULAR
 
 
+def test_user_subdirectory_needs_no_separate_root(root):
+    assert not _wa(root, sub="deliverables").exists()
+    tar = _tar(root, [("deliverables/report.md", b"report")])
+    fsops.import_tar("wa1", "work", tar)
+    listing = fsops.list_files("wa1", "work", 100)
+    assert [item["path"] for item in listing["files"]] == ["deliverables/report.md"]
+    out = io.BytesIO()
+    fsops.read_file("wa1", "work", "deliverables/report.md", out, io.StringIO())
+    assert out.getvalue() == b"report"
+    with pytest.raises(fsops.OpError) as invalid:
+        fsops.list_files("wa1", "deliverables", 100)
+    assert invalid.value.code == fsops.EXIT_INVALID
+    with pytest.raises(fsops.OpError) as invalid:
+        fsops.import_tar("wa1", "deliverables", tar)
+    assert invalid.value.code == fsops.EXIT_INVALID
+
+
 def test_read_reports_before_after_stat(root):
-    (_wa(root, sub="deliverables") / "r.md").write_text("report")
+    (_wa(root) / "r.md").write_text("report")
     out, err = io.BytesIO(), io.StringIO()
-    fsops.read_file("wa1", "deliverables", "r.md", out, err)
+    fsops.read_file("wa1", "work", "r.md", out, err)
     before, after = (json.loads(line) for line in err.getvalue().splitlines())
     assert out.getvalue() == b"report" and before == after and before["size"] == 6
 

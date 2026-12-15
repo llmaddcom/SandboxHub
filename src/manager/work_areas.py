@@ -3,7 +3,7 @@
 
 宿主目录布局（``WORK_AREA_ROOT`` 下）：
 
-- ``work-areas/<work_area_id>/{work,deliverables}``：工作区，实例以读写 bind 进入；
+- ``work-areas/<work_area_id>/work``：工作区，实例以读写 bind 进入；
   实例回收后保留，删除工作区须显式调用。读取、统计、导入、删除经 cr-fs（root、不跟随软链接）。
 - ``work-areas/<work_area_id>/tmp``：实例 ``/tmp`` 的宿主目录（布局 v2、请求带 ``tmp`` 规则时
   以读写 bind 进入）。路径固定、实例回收后仍可列举和读取；里面的东西留不留由清理规则决定
@@ -13,7 +13,7 @@
   ``workspace-files/AGENTS.md``：以单文件只读 bind 进 ``/workspace``，更新须就地改写
   （单文件 bind 指向 inode，rename 替换对实例不可见）。
 
-工作区的 ``work`` / ``deliverables`` 由 Hub 直接创建（属主是 Hub 用户、0755）；租户在容器内是
+工作区的 ``work`` 由 Hub 直接创建（属主是 Hub 用户、0755）；租户在容器内是
 root，照样可写。
 """
 from __future__ import annotations
@@ -38,12 +38,12 @@ from src.manager.layouts import RETIRED_WORKSPACE_FILES, WORKSPACE_FILES
 from src.manager.paths import require_id, split_relative
 from src.protocol import CONTEXT_MAX_FILE_BYTES, CONTEXT_MAX_FILES, WORKSPACE_FILE_MAX_BYTES
 
-WORK_AREA_ROOTS = ("work", "deliverables")
+WORK_ROOT = "work"
 # 实例 /tmp 的宿主目录：可列举、可读取，不接受导入。
 TMP_ROOT = "tmp"
 # /tmp 下的固定目录，与 images/fs/fsops.py 的 TMP_OUTPUTS 同名。
 TMP_OUTPUTS = "outputs"
-READ_ROOTS = (*WORK_AREA_ROOTS, TMP_ROOT)
+READ_ROOTS = (WORK_ROOT, TMP_ROOT)
 TMP_POLICY_FILE = "tmp-policy.json"
 
 
@@ -74,13 +74,11 @@ class WorkAreas:
         require_id(work_area_id, "工作区 ID")
         return self._fs.host_path("work-areas", work_area_id)
 
-    def bind_sources(self, work_area_id: str) -> dict[str, Path]:
-        base = self.host_dir(work_area_id)
-        return {root: base / root for root in WORK_AREA_ROOTS}
+    def work_dir(self, work_area_id: str) -> Path:
+        return self.host_dir(work_area_id) / WORK_ROOT
 
     def _ensure_sync(self, work_area_id: str) -> None:
-        for path in self.bind_sources(work_area_id).values():
-            path.mkdir(parents=True, exist_ok=True, mode=0o755)
+        self.work_dir(work_area_id).mkdir(parents=True, exist_ok=True, mode=0o755)
 
     async def ensure(self, work_area_id: str) -> None:
         await asyncio.to_thread(self._ensure_sync, work_area_id)
@@ -136,13 +134,12 @@ class WorkAreas:
         return result
 
     def _clear_v2_mountpoints_sync(self, work_area_id: str) -> list[str]:
-        """布局 v2 把 deliverables 与平台文件叠挂在宿主 ``work/`` 里：``work/deliverables`` 须是目录、
-        ``work/AGENTS.md`` 等须是普通文件或不存在。租户留下的软链接或其他类型会让挂载落到别处或
-        直接失败，挪到一旁（``<名字>.moved-<时间>``），内容不删。返回被挪走的名字。
+        """布局 v2 的平台文件以单文件方式叠挂在工作目录内，挂载点须是普通文件或不存在。
+        遇到会改变挂载位置或阻止挂载的软链接等条目，将其挪到一旁（``<名字>.moved-<时间>``），内容不删。返回被挪走的名字。
 
         不再下发的平台文件（``RETIRED_WORKSPACE_FILES``）早先的挂载点是宿主 ``work/`` 里的空文件，
         实例回收后留在 ``/workspace``：空的普通文件直接删掉，非空的是租户写的内容，保留。"""
-        work = self.bind_sources(work_area_id)["work"]
+        work = self.work_dir(work_area_id)
         for name in RETIRED_WORKSPACE_FILES:
             path = work / name
             try:
@@ -154,15 +151,14 @@ class WorkAreas:
                     os.unlink(path)
                 except OSError as exc:
                     logger.warning(f"遗留的空平台文件删不掉 | work_area={work_area_id} | {name} | err={exc}")
-        expected = {"deliverables": stat.S_ISDIR, **{name: stat.S_ISREG for name in WORKSPACE_FILES}}
         moved: list[str] = []
-        for name, ok in expected.items():
+        for name in WORKSPACE_FILES:
             path = work / name
             try:
                 mode = os.lstat(path).st_mode
             except FileNotFoundError:
                 continue
-            if ok(mode):
+            if stat.S_ISREG(mode):
                 continue
             aside = work / f"{name}.moved-{int(time.time())}"
             try:
@@ -242,7 +238,7 @@ class WorkAreas:
     async def import_tar(self, work_area_id: str, root: str, chunks: AsyncIterator[bytes]) -> dict:
         """把上传的 tar 流落到暂存区，再由 cr-fs 解包进工作区。"""
         require_id(work_area_id, "工作区 ID")
-        if root not in WORK_AREA_ROOTS:
+        if root != WORK_ROOT:
             raise ValueError(f"非法目录：{root!r}")
         await self.ensure(work_area_id)
         name = f"import-{uuid.uuid4().hex}.tar"
@@ -308,7 +304,7 @@ class InstanceDirs:
                 target.chmod(0o644)
             return base
         root = self.root_dir(sandbox_id)
-        for sub in ("inputs", "context", "work", "deliverables", "role/notes", "role/skills", "role/knowledge", "role/diary"):
+        for sub in ("inputs", "context", "work", "role/notes", "role/skills", "role/knowledge", "role/diary"):
             (root / sub).mkdir(parents=True, exist_ok=True)
         for directory in sorted(root.rglob("*"), reverse=True):
             if directory.is_dir():

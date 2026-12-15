@@ -83,7 +83,7 @@ work_area:
   image_code: "sandbox-code:2026.12.04-1"
   image_ubuntu: "sandbox-ubuntu:2026.12.04-1"
   # cr-fs 特权 sidecar（host 网络）：rclone 角色目录挂载、netguard iptables、工作区文件操作
-  image_fs: "sandbox-fs:2026.11.10-1"
+  image_fs: "sandbox-fs:2026.12.15-1"
   # 实例资源、后台任务上限、实例并发配额、工作区软上限、空闲回收都是平台策略：由后端随 acquire 下发
   # （见下方 host 段与 README「Computer policy」），不在这里。
   # GET /v2/work-areas/{id}/jobs 长轮询单次最多等多久（秒），超出按此截断，经 capabilities.protocol 上报；
