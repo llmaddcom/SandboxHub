@@ -3,7 +3,9 @@
 HTTP 透传转发器
 
 职责：将 /v1/sandboxes/{id}/proxy/{path} 的请求原样转发给容器的 :8000/{path}。
-使用模块级 AsyncClient 连接池，避免每次请求新建 TCP 连接。
+每个请求独立创建 AsyncClient、用完即关，不复用跨请求连接：容器重建后 IP 可能被
+Docker 复用，常驻连接池会把旧连接或旧 base_url 带到新容器上，导致重建后的首个
+请求被断开（SandboxHub#137）。
 """
 from __future__ import annotations
 
@@ -14,9 +16,6 @@ from fastapi import Request, Response
 from loguru import logger
 
 from src.config import SANDBOX_API_PORT, settings
-
-# 模块级连接池，按容器 IP 缓存 client
-_client_pool: dict[str, httpx.AsyncClient] = {}
 
 # hop-by-hop 请求头，不透传给容器；实例 token、Hub API key 与任务来源由 Hub 掌握，调用方带来的一律丢弃
 _SKIP_REQ_HEADERS = {
@@ -31,31 +30,34 @@ _SKIP_RESP_HEADERS = {"transfer-encoding", "content-encoding"}
 
 
 def _get_client(container_ip: str) -> httpx.AsyncClient:
-    if container_ip not in _client_pool:
-        _client_pool[container_ip] = httpx.AsyncClient(
-            base_url=f"http://{container_ip}:{SANDBOX_API_PORT}",
-            # 读超时须覆盖终端单次请求的最长时长（旧契约 timeout 上限 300s；job 契约
-            # wait 上限 120s，issue #30）+ 回传余量，否则长命令被代理层先掐断成 502；
-            # 建连超时独立收紧，让「容器已死」快速失败。
-            timeout=httpx.Timeout(
-                settings.PROXY_READ_TIMEOUT, connect=settings.PROXY_CONNECT_TIMEOUT
-            ),
-            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
-        )
-    return _client_pool[container_ip]
+    """为单次转发创建独立 client（不跨请求复用连接）。"""
+    return httpx.AsyncClient(
+        base_url=f"http://{container_ip}:{SANDBOX_API_PORT}",
+        # 读超时须覆盖终端单次请求的最长时长（旧契约 timeout 上限 300s；job 契约
+        # wait 上限 120s，issue #30）+ 回传余量，否则长命令被代理层先掐断成 502；
+        # 建连超时独立收紧，让「容器已死」快速失败。
+        timeout=httpx.Timeout(
+            settings.PROXY_READ_TIMEOUT, connect=settings.PROXY_CONNECT_TIMEOUT
+        ),
+        limits=httpx.Limits(max_keepalive_connections=0, max_connections=1),
+    )
+
+
+async def _close_quietly(client: httpx.AsyncClient) -> None:
+    try:
+        await client.aclose()
+    except Exception:
+        pass
 
 
 async def close_client(container_ip: str) -> None:
-    """关闭并移除指定 IP 的连接池 client。容器销毁时调用，防止连接泄漏和跨沙盒错误路由。"""
-    client = _client_pool.pop(container_ip, None)
-    if client:
-        await client.aclose()
+    """兼容保留：转发不再持有常驻连接池，无需清理。"""
+    return
 
 
 async def close_all_clients() -> None:
-    """关闭所有缓存的连接池 client，通常在应用关闭时调用。"""
-    for ip in list(_client_pool.keys()):
-        await close_client(ip)
+    """兼容保留：转发不再持有常驻连接池，无需清理。"""
+    return
 
 
 async def forward(
@@ -82,8 +84,8 @@ async def forward(
     if extra_headers:
         req_headers.update(extra_headers)
 
+    client = _get_client(container_ip)
     try:
-        client = _get_client(container_ip)
         resp = await client.request(
             method=request.method,
             url=f"/{path}",
@@ -131,6 +133,8 @@ async def forward(
             reason="proxy_error",
             detail="代理转发失败，已触发沙盒体检。若持续失败请重新 acquire。",
         )
+    finally:
+        await _close_quietly(client)
 
 
 def _error_response(status_code: int, **payload: str) -> Response:
