@@ -1,7 +1,7 @@
 """v2 路由：鉴权前提、请求校验、错误映射、文件读取头、v1 排空。服务层用 mock，不跑 lifespan。"""
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -254,19 +254,19 @@ async def test_proxy_round_trips_proc_requests_untagged(client, service, with_ke
             "origin": request.headers.get("x-sandbox-job-origin"),
         }
 
-    forwarder._client_pool["172.30.0.9"] = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=container), base_url="http://172.30.0.9:8000"
-    )
+    def _fresh_client(_ip: str) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=container), base_url="http://172.30.0.9:8000"
+        )
+
     start = {"name": "engine", "argv": ["dsh"], "files": [{"path": "/tmp/f", "content_b64": "A" * (3 << 20)}]}
-    try:
+    with patch.object(forwarder, "_get_client", side_effect=_fresh_client):
         async with client:
             posted = (await client.post("/v2/sandboxes/sb_1/proxy/api/procs", json=start, headers=HEADERS)).json()
             listed = (
                 await client.get("/v2/sandboxes/sb_1/proxy/api/procs", params={"name": "engine"}, headers=HEADERS)
             ).json()
             deleted = (await client.delete("/v2/sandboxes/sb_1/proxy/api/procs/p_1", headers=HEADERS)).json()
-    finally:
-        await forwarder.close_client("172.30.0.9")
     assert posted["method"] == "POST" and posted["path"] == "api/procs" and posted["size"] > 3 << 20
     assert listed["method"] == "GET" and listed["query"] == {"name": "engine"}
     assert deleted["method"] == "DELETE" and deleted["path"] == "api/procs/p_1"
@@ -286,15 +286,15 @@ async def test_proxy_passes_per_command_env_through_unchanged(client, service, w
     async def echo(path: str, request: Request):
         return {"body": await request.json(), "origin": request.headers.get("x-sandbox-job-origin")}
 
-    forwarder._client_pool["172.30.0.9"] = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=container), base_url="http://172.30.0.9:8000"
-    )
+    def _fresh_client(_ip: str) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=container), base_url="http://172.30.0.9:8000"
+        )
+
     body = {"command": "cr_tools x", "wait": 5, "env": {"CR_SANDBOX_TOKEN": "tok-1", "CR_API_BASE": "http://api"}}
-    try:
+    with patch.object(forwarder, "_get_client", side_effect=_fresh_client):
         async with client:
             r = await client.post(f"/v2/sandboxes/sb_1/proxy/{path}", json=body, headers=HEADERS)
-    finally:
-        await forwarder.close_client("172.30.0.9")
     assert r.status_code == 200
     assert r.json() == {"body": body, "origin": '{"session_id":"s","turn_id":"t"}'}
     service.terminal_start.assert_called_once()

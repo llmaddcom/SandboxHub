@@ -44,21 +44,41 @@ def test_get_container_ip_raises_when_no_ip(mock_docker):
         manager._get_container_ip(container)
 
 
+def _mock_http_client(status_code: int = 200, side_effect: Exception | None = None):
+    client = MagicMock()
+    resp = MagicMock(status_code=status_code)
+    client.get = AsyncMock(return_value=resp) if side_effect is None else AsyncMock(side_effect=side_effect)
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+    return client
+
+
 @pytest.mark.asyncio
-async def test_is_healthy_returns_true_on_connection(mock_docker):
+async def test_is_healthy_returns_true_on_http_200(mock_docker):
     manager = ContainerManager()
-    with patch("asyncio.open_connection", new_callable=AsyncMock) as mock_conn:
-        writer = MagicMock()
-        writer.wait_closed = AsyncMock()
-        mock_conn.return_value = (MagicMock(), writer)
+    client = _mock_http_client(200)
+    with patch("src.manager.container_manager.httpx.AsyncClient", return_value=client) as cls:
         result = await manager.is_healthy("172.17.0.5")
     assert result is True
+    client.get.assert_awaited_once_with("http://172.17.0.5:8000/api/system/health")
+    assert cls.call_args.kwargs["timeout"] == 2.0
+    assert cls.call_args.kwargs["trust_env"] is False
+
+
+@pytest.mark.asyncio
+async def test_is_healthy_returns_false_on_non_200(mock_docker):
+    manager = ContainerManager()
+    client = _mock_http_client(503)
+    with patch("src.manager.container_manager.httpx.AsyncClient", return_value=client):
+        result = await manager.is_healthy("172.17.0.5")
+    assert result is False
 
 
 @pytest.mark.asyncio
 async def test_is_healthy_returns_false_on_error(mock_docker):
     manager = ContainerManager()
-    with patch("asyncio.open_connection", side_effect=ConnectionRefusedError):
+    client = _mock_http_client(side_effect=ConnectionRefusedError)
+    with patch("src.manager.container_manager.httpx.AsyncClient", return_value=client):
         result = await manager.is_healthy("172.17.0.5")
     assert result is False
 

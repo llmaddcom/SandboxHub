@@ -2,56 +2,55 @@
 """
 forwarder 单元测试
 
-验证模块级连接池的生命周期行为（close_client / close_all_clients）。
+验证每次转发独立创建/关闭 client（不复用常驻连接池）以及结构化错误响应。
 """
+import json
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
 import pytest
-from unittest.mock import AsyncMock, patch
 
 import src.proxy.forwarder as forwarder_module
-from src.proxy.forwarder import close_client, close_all_clients
-
-
-@pytest.fixture(autouse=True)
-def reset_client_pool():
-    """每个测试前后清空连接池，防止测试间状态污染。"""
-    forwarder_module._client_pool.clear()
-    yield
-    forwarder_module._client_pool.clear()
+from src.proxy.forwarder import close_all_clients, close_client
 
 
 @pytest.mark.asyncio
-async def test_close_client_removes_from_pool():
-    mock_client = AsyncMock()
-    forwarder_module._client_pool["172.17.0.5"] = mock_client
+async def test_close_client_is_noop():
+    # 转发不再持有常驻连接池；保留函数仅为兼容调用方，不应抛异常
     await close_client("172.17.0.5")
-    mock_client.aclose.assert_awaited_once()
-    assert "172.17.0.5" not in forwarder_module._client_pool
-
-
-@pytest.mark.asyncio
-async def test_close_client_noop_for_unknown_ip():
-    # should not raise
     await close_client("1.2.3.4")
 
 
 @pytest.mark.asyncio
-async def test_close_all_clients_closes_all():
-    mock1 = AsyncMock()
-    mock2 = AsyncMock()
-    forwarder_module._client_pool["172.17.0.5"] = mock1
-    forwarder_module._client_pool["172.17.0.6"] = mock2
+async def test_close_all_clients_is_noop():
     await close_all_clients()
-    mock1.aclose.assert_awaited_once()
-    mock2.aclose.assert_awaited_once()
-    assert len(forwarder_module._client_pool) == 0
+
+
+@pytest.mark.asyncio
+async def test_forward_creates_and_closes_client_per_request():
+    """每次转发独立建 client 并关闭：容器重建/IP 复用后不会命中旧连接。"""
+    from src.proxy.forwarder import forward
+
+    clients = []
+
+    def fake_get_client(_ip):
+        c = AsyncMock()
+        c.request = AsyncMock(return_value=httpx.Response(200, json={"success": True}))
+        clients.append(c)
+        return c
+
+    req = _fake_request()
+    with patch.object(forwarder_module, "_get_client", side_effect=fake_get_client) as get_client:
+        r1 = await forward("172.17.0.9", "api/terminal/execute", req)
+        r2 = await forward("172.17.0.9", "api/terminal/execute", req)
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert get_client.call_count == 2
+    assert len(clients) == 2 and clients[0] is not clients[1]
+    clients[0].aclose.assert_awaited_once()
+    clients[1].aclose.assert_awaited_once()
 
 
 # ── 结构化错误响应（issue #4）─────────────────────────────────────────────────
-
-import json
-
-import httpx
-from unittest.mock import MagicMock
 
 
 def _fake_request() -> MagicMock:
@@ -68,8 +67,10 @@ async def _forward_with_error(exc: Exception):
 
     client = AsyncMock()
     client.request = AsyncMock(side_effect=exc)
-    forwarder_module._client_pool["172.17.0.9"] = client
-    return await forward("172.17.0.9", "api/terminal/execute", _fake_request())
+    with patch.object(forwarder_module, "_get_client", return_value=client):
+        resp = await forward("172.17.0.9", "api/terminal/execute", _fake_request())
+    client.aclose.assert_awaited_once()
+    return resp
 
 
 @pytest.mark.asyncio
@@ -122,7 +123,8 @@ async def test_request_body_is_forwarded_as_stream_without_buffering():
 
     client = AsyncMock()
     client.request.side_effect = request
-    forwarder_module._client_pool["172.17.0.9"] = client
-    response = await forward("172.17.0.9", "api/file/upload", req)
+    with patch.object(forwarder_module, "_get_client", return_value=client):
+        response = await forward("172.17.0.9", "api/file/upload", req)
     assert response.status_code == 200 and sent == chunks
     req.body.assert_not_called()
+    client.aclose.assert_awaited_once()
