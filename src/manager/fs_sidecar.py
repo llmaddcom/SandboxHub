@@ -50,6 +50,19 @@ _ROLE_MOUNT_CONCURRENCY = 4
 MOUNT_COMMANDS = ("mount2", "mount")
 
 
+# 后台起一个 rclone，等挂载点出现；进程先退出就带日志末尾报错。不用 rclone 自己的 --daemon：
+# 它和 --log-file 一起用时每次挂载固定多等 2 秒，几个挂载还互相排队（#143）。
+_START_MOUNT = """
+log=$1 point=$2; shift 2
+setsid "$@" >>"$log" 2>&1 </dev/null &
+trap 'kill $!; exit 1' TERM
+until grep -qF " $point " /proc/self/mountinfo; do
+    kill -0 $! 2>/dev/null || { tail -n 5 "$log" >&2; exit 1; }
+    sleep 0.05
+done
+"""
+
+
 def _mount_command() -> str:
     command = settings.RCLONE_MOUNT_COMMAND
     if command not in MOUNT_COMMANDS:
@@ -273,24 +286,27 @@ class FsSidecar:
             raise RuntimeError(f"建挂载点失败 | key={key} | err={err.decode(errors='replace')}")
         cmd = [
             "rclone", _mount_command(), remote, point,
-            "--daemon", "--allow-other",
+            "--allow-other",
             "--vfs-cache-mode", settings.RCLONE_VFS_CACHE_MODE,
             "--vfs-cache-max-size", settings.RCLONE_VFS_CACHE_MAX_SIZE,
             "--vfs-write-back", settings.RCLONE_VFS_WRITE_BACK,
             "--dir-cache-time", settings.RCLONE_DIR_CACHE_TIME,
             "--cache-dir", cache,
-            "--log-level", "INFO", "--log-file", log,
+            "--log-level", "INFO",
         ]
         if spec.mode == "ro":
             cmd.append("--read-only")
         for rule in spec.exclude:
             # 被排除的路径列不出、读不到，写入也不会上传到存储（只留在本地 VFS 缓存）
             cmd += ["--exclude", rule]
-        code, _, err = await self.exec(cmd, env=settings.minio_rclone_env(from_host=True))
+        budget = settings.MOUNT_READY_RETRIES * settings.MOUNT_READY_INTERVAL
+        code, _, err = await self.exec(
+            ["timeout", f"{budget:g}", "sh", "-c", _START_MOUNT, "mount", log, point, *cmd],
+            env=settings.minio_rclone_env(from_host=True),
+        )
         if code != 0:
-            raise RuntimeError(
-                f"rclone 挂载失败 | key={key} | remote={remote} | err={err.decode(errors='replace')[-500:]}"
-            )
+            reason = f"{budget:g} 秒内没挂上" if code == 124 else err.decode(errors="replace")[-500:]
+            raise RuntimeError(f"rclone 挂载失败 | key={key} | remote={remote} | err={reason}")
         for _ in range(settings.MOUNT_READY_RETRIES):
             status = await self.mount_status()
             if status.get(key):

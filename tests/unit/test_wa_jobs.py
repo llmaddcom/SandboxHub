@@ -576,7 +576,7 @@ async def test_capabilities_report_terminal_jobs_and_limits(svc, monkeypatch):
     service, _ = svc
     monkeypatch.setattr(settings, "WORK_AREA_JOBS_WAIT_MAX", 7)
     caps = service.capabilities()
-    assert caps["terminal_jobs"] == 2
+    assert caps["terminal_jobs"] == 3   # 3 = 在跑的任务响应带 pid（#141）
     assert caps["shell_env"] == 1   # 终端 execute 收按命令注入的 env（#117）
     assert caps["mount_targets"] == 1   # acquire 的角色挂载项收 target（#124）
     assert caps["limits"]["jobs_wait_max"] == 7

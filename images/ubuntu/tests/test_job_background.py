@@ -5,6 +5,7 @@
 
 import json
 import os
+import subprocess
 import time
 
 import pytest
@@ -204,3 +205,77 @@ def test_log_retention_sweeps_only_old_ended_jobs(client, monkeypatch):
     assert next(e for e in activity["jobs"] if e["job_id"] == old["job_id"])["exit_code"] == 0
     client.post("/api/terminal/kill", json={"job_id": live["job_id"], "signal": "KILL"})
     _wait(client, live["job_id"])
+
+
+def _session(pid: int) -> list[int]:
+    """会话里还活着的进程（僵尸不算）。"""
+    listed = subprocess.run(["ps", "-o", "pid=,stat=", "-s", str(pid)], capture_output=True, text=True)
+    return [int(row.split()[0]) for row in listed.stdout.splitlines() if row.split()[1][0] != "Z"]
+
+
+def _gone(pid: int, seconds: float) -> bool:
+    deadline = time.time() + seconds
+    while _session(pid):
+        if time.time() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash"])
+def test_running_job_reports_the_pid_of_its_own_session(client, monkeypatch, shell):
+    """pid 是包装 shell，也是会话号（#141）：外层 shell 是 dash 时也一样。"""
+    monkeypatch.setenv("SHELL", shell)
+    job = _run(client, "sleep 30", wait=0.3, background=True)
+    pid = job["pid"]
+    assert job["status"] == "running" and os.getsid(pid) == pid
+    assert _wait(client, job["job_id"], 0)["pid"] == pid
+    client.post("/api/terminal/kill", json={"job_id": job["job_id"], "signal": "KILL"})
+    # 结束后不再回报：进程号可能已分给别的进程
+    assert _wait(client, job["job_id"])["pid"] is None
+
+
+# ``timeout`` 自建进程组，后台的 sleep 留在原来的组里：只按进程组停会漏掉一边。
+_TWO_GROUPS = "sleep 30 & timeout 300 sleep 31; echo after"
+# 不理 TERM / INT 的命令，只有 KILL 停得掉。
+_STUBBORN = "trap '' INT TERM; sleep 30 & timeout 300 sh -c 'while :; do sleep 0.2; done'"
+
+
+@pytest.mark.parametrize(
+    ("command", "stops", "exit_code"),
+    [(_TWO_GROUPS, "pkill -s {}", 143), (_STUBBORN, "pkill -9 -s {}", 137)],
+)
+def test_another_command_stops_the_whole_job_by_its_pid(client, command, stops, exit_code):
+    job = _run(client, command, wait=0.5, background=True)
+    pid = job["pid"]
+    assert len({os.getpgid(p) for p in _session(pid)}) == 2
+    assert _run(client, stops.format(pid))["exit_code"] == 0
+    done = _wait(client, job["job_id"])
+    assert (done["status"], done["exit_code"], done["kill_reason"]) == ("exited", exit_code, None)
+    assert "after" not in done["output"] and _gone(pid, 1)
+    assert _ledger_entry(client, job["job_id"])["exit_code"] == exit_code
+
+
+@pytest.mark.parametrize(
+    ("command", "signal", "exit_code"),
+    [(_TWO_GROUPS, "INT", 130), (_TWO_GROUPS, "TERM", 143), (_STUBBORN, "KILL", 137)],
+)
+def test_platform_kill_reaches_every_process_group_of_the_job(client, command, signal, exit_code):
+    """界面点停止、取消回合都走这里：任务当场结束，没有进程留下。"""
+    job = _run(client, command, wait=0.5, background=True)
+    pid = job["pid"]
+    client.post("/api/terminal/kill", json={"job_id": job["job_id"], "signal": signal, "by": "user"})
+    done = _wait(client, job["job_id"], 2)
+    assert (done["status"], done["exit_code"]) == ("killed", exit_code)
+    assert "after" not in done["output"]
+    # 后台子进程默认不理 INT，宽限后扫掉。
+    assert _gone(pid, bash_mod.KILL_GRACE + 1)
+    assert _ledger_entry(client, job["job_id"])["ended_at"]
+
+
+def test_pid_is_null_until_the_shell_has_started(client, monkeypatch):
+    monkeypatch.setattr(bash_mod.Job, "_read_int", lambda self, suffix: None)
+    job = client.post(
+        "/api/terminal/execute", json={"command": "sleep 0.2", "background": True}, headers=ORIGIN
+    ).json()
+    assert job["status"] == "running" and job["pid"] is None

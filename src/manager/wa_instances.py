@@ -70,8 +70,9 @@ from src.proxy.forwarder import SANDBOX_TOKEN_HEADER, close_client
 # 未声明 layout_version 的请求按 v1 处理（引入 v2 之前的调用方）；能力里的 ``layout_version`` 也报 1，
 # 新调用方看 ``layout_versions``（#71：报最高版会让只认 1 的已发布后端拒绝整个 Hub）。
 LAYOUT_VERSION = layouts.V1.version
-# 终端任务契约代次，经 /v2/capabilities 的 ``terminal_jobs`` 上报（SandboxHub#90）
-TERMINAL_JOBS_VERSION = 2
+# 终端任务契约代次，经 /v2/capabilities 的 ``terminal_jobs`` 上报：2 = 后台任务与结果回报（SandboxHub#90），
+# 3 = 在跑的任务响应带 pid（SandboxHub#141）
+TERMINAL_JOBS_VERSION = 3
 # 按命令注入环境变量的契约代次，经 ``shell_env`` 上报（SandboxHub#117；与电脑端 hello 能力位同名同义）：
 # 1 = 终端 execute / execute/stream 收 ``env``，只对这条命令生效，不进会话环境、命令行与作业记录
 SHELL_ENV_VERSION = 1
