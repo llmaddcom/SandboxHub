@@ -18,6 +18,10 @@ from src.computer_policy import (
 MIB = 1024 * 1024
 # 宿主能力读不出：不按它截断
 NO_CAPACITY = HostCapacity(cpus=0.0, memory_mb=0, pids=0)
+# 默认天花板（system.yaml 与代码默认）
+DEFAULT_CEILING = HostCeiling(
+    max_instances=0, cpus=4.0, memory_mb=8192, pids=8192, shm_mb=2048, default_shm_mb=2048
+)
 
 
 def _host(**kw) -> HostCeiling:
@@ -51,6 +55,43 @@ def test_ceiling_rule(requested, ceiling, expected, truncated):
     assert bool(reasons) is truncated
     if truncated:
         assert reasons == ("memory_mb 请求 16384，宿主上限 8192",)
+
+
+@pytest.mark.parametrize(
+    ("requested", "expected", "truncated"),
+    [
+        # 平台没下发或下发 0：取天花板，不算截断
+        (Resources(), Resources(memory_mb=8192, cpus=4.0, pids=8192, shm_mb=2048), []),
+        # 平台默认下发的 2 核 / 4 GiB / 4096：原样采用
+        (
+            Resources(memory_mb=4096, cpus=2, pids=4096),
+            Resources(memory_mb=4096, cpus=2.0, pids=4096, shm_mb=2048),
+            [],
+        ),
+        (
+            Resources(memory_mb=65536, cpus=16, pids=100000, shm_mb=8192),
+            Resources(memory_mb=8192, cpus=4.0, pids=8192, shm_mb=2048),
+            [
+                "memory_mb 请求 65536，宿主上限 8192",
+                "cpus 请求 16，宿主上限 4",
+                "pids 请求 100000，宿主上限 8192",
+                "shm_mb 请求 8192，宿主上限 2048",
+            ],
+        ),
+    ],
+)
+def test_default_ceilings(requested, expected, truncated):
+    capacity = HostCapacity(cpus=20.0, memory_mb=124608, pids=4194304)
+    limits, reasons = resolve(ComputerLimits(resources=requested), DEFAULT_CEILING, capacity)
+    assert limits.resources == expected and list(reasons) == truncated
+
+
+def test_default_ceilings_on_a_host_smaller_than_them():
+    """宿主比默认天花板还小：截到宿主实际值并写明，Docker 不会因核数超限拒绝建容器。"""
+    capacity = HostCapacity(cpus=2.0, memory_mb=1024, pids=4096)
+    limits, reasons = resolve(ComputerLimits(), DEFAULT_CEILING, capacity)
+    assert limits.resources == Resources(memory_mb=1024, cpus=2.0, pids=4096, shm_mb=1024)
+    assert [r.split()[0] for r in reasons] == ["memory_mb", "cpus", "pids", "shm_mb"]
 
 
 def test_all_resources_capped_and_jobs_passed_through():

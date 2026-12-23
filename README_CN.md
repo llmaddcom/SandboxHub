@@ -454,11 +454,11 @@ Ubuntu 容器对外暴露 40+ REST 接口和 30+ MCP 工具，主要分类：
 
 ### 电脑策略与协议上限（v2，SandboxHub#111）
 
-产品限制归平台：后端每次 `POST /v2/work-areas/{id}/acquire` 带一份电脑策略，Hub 照做并在响应里回显 `effective_limits`。全部默认 0 = 不限，不认识这些字段的旧后端不发，就是全 0。
+产品限制归平台：后端每次 `POST /v2/work-areas/{id}/acquire` 带一份电脑策略，Hub 照做并在响应里回显 `effective_limits`。全部默认 0，不认识这些字段的旧后端不发，也是全 0：任务与配额不限，资源取下面的宿主天花板。
 
 - 请求：`limits`（平铺：`memory_mb`、`cpus`、`pids`、`shm_mb`，shm 为 0 取 `host.default_shm_mb`）、`jobs`（`max_lifetime_seconds`、`max_live`、`ledger_retention_seconds`、`log_retention_seconds`）、`quota`（`max_per_role`、`max_per_user`，占名额时原子执行，超限 409 `role_limit` / `user_limit`）。
 - 回显：`effective_limits = {schema_version, limits, jobs, quota, applied, reasons}`。值在建实例时定下：复用时值相同直接用（`applied=now`）；值不同且空闲就重建（`policy_changed`，工作区与 `/tmp` 保留）；正忙就保留旧实例、回显它实际在用的值，`applied=next_instance`。Hub 重启后从 HostConfig 与任务 env 读回实际值。
-- 宿主天花板（`config/system.yaml` 的 `host.*`，0 = 不封顶）：`max_instances`（整台宿主的实例数，满了 409 `host_limit`）、`ceiling_cpus` / `ceiling_memory_mb` / `ceiling_pids` / `ceiling_shm_mb`、`default_shm_mb`（2048，须大于 0）。请求 0 取天花板，天花板 0 取请求，都不为 0 取较小值，截断写进 `reasons`。最后再按宿主实际能力（Docker 报的核数与内存、内核 `pid_max`，`/dev/shm` 计入内存）截断并写明（如「cpus 64 超过宿主核数 32，已按宿主核数截断」），不让 acquire 失败：一个配错的值不能让所有用户都申请不到电脑。
+- 宿主天花板（`config/system.yaml` 的 `host.*`，0 = 不封顶）：`max_instances`（整台宿主的实例数，默认 0，满了 409 `host_limit`）、`ceiling_cpus`（默认 4 核）/ `ceiling_memory_mb`（8192）/ `ceiling_pids`（8192）/ `ceiling_shm_mb`（2048）、`default_shm_mb`（2048，须大于 0）。资源天花板默认就有，平台没下发或下发 0 时一台电脑也拖不垮整机；后端默认下发的 2 核、4 GiB、4096 个进程都在其下，不受影响。改天花板不动正在跑的实例：和其他策略变化一样在新建时生效，解析后数值不同的空闲实例在下次 acquire 时重建。宿主内存不大于 `ceiling_memory_mb` 时要调小它，否则一台实例仍可能用光内存。请求 0 取天花板，天花板 0 取请求，都不为 0 取较小值，截断写进 `reasons`。最后再按宿主实际能力（Docker 报的核数与内存、内核 `pid_max`，`/dev/shm` 计入内存）截断并写明（如「cpus 64 超过宿主核数 32，已按宿主核数截断」），不让 acquire 失败：一个配错的值不能让所有用户都申请不到电脑。
 - 工作区软上限与空闲回收归平台；`/usage` 只报用量。
 - 容器时区：v2 acquire 的 `env` 在新建实例的容器时注入，复用实例时忽略。createrole 以 `{"TZ": "<IANA 名>"}` 下发用户时区；镜像里写死的 `TZ=Asia/Shanghai` 只在没下发 `TZ` 时生效。
 - `GET /v2/capabilities` 上报 `computer_policy: 1` 与 `protocol`（终端等待 120 秒、超时 300 秒、输出首尾各 25600 字节，procs 读取等待与字节上限，`/jobs` 长轮询上限，view 页长 256..1000000，context 64 个文件 / 单个 1 MiB，workspace 文件 1 MiB，文件列表上限、指纹批量 128、self 排除 16，inputs 路径 1024 字符 / 单段 255 字节）。声明在 `src/protocol.py`，容器侧的值由 `tests/unit/test_protocol.py` 与 `images/ubuntu/app` 逐项对比。等待类超出会被截断，inputs 超出只跳过该条目，其余超出即拒绝。旧后端仍可读 `limits` 兼容块（不下发时的实际值，全 0）。
