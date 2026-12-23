@@ -36,7 +36,7 @@ pytestmark = pytest.mark.skipif(
 
 RAND = uuid.uuid4().hex[:6]
 IMAGE_CODE = os.environ.get("LIVE_IMAGE_CODE", "sandbox-code:2026.12.04-1")
-IMAGE_FS = os.environ.get("LIVE_IMAGE_FS", "sandbox-fs:2026.11.10-1")
+IMAGE_FS = os.environ.get("LIVE_IMAGE_FS", "sandbox-fs:2026.12.15-1")
 GW_PORT = 18555
 # 测试里所有命令都受这个上限约束（平台对每个 job 生效），单条命令须远短于它
 JOB_MAX = 12
@@ -202,7 +202,8 @@ async def test_work_area_isolation_end_to_end(live):
         )
         assert code == 0, out
         assert out.splitlines()[0] == "/workspace/work"
-        for name in ("context", "deliverables", "inputs", "role", "work"):
+        assert "deliverables" not in out.splitlines()
+        for name in ("context", "inputs", "role", "work"):
             assert name in out
         assert "user document v1" in out and "工作区说明" in out and "say hello" in out
 
@@ -308,27 +309,27 @@ async def test_work_area_isolation_end_to_end(live):
         # ── 7. 归档读取：普通文件可读且稳定，软链接与越界路径拒绝 ─────────────
         code, out = await _sh(
             a,
-            "echo report > /workspace/deliverables/report.md; "
-            "ln -s /workspace/inputs/docs/brief.txt /workspace/deliverables/link.md; "
+            "echo report > /workspace/work/report.md; "
+            "ln -s /workspace/inputs/docs/brief.txt /workspace/work/link.md; "
             "ln -s ../../wa-b/work /workspace/work/escape; echo secret-b > /dev/null",
         )
         assert code == 0, out
         await _sh(b, "echo secret-b > /workspace/work/secret.txt")
-        got = await service.work_areas.read("wa-a", "deliverables", "report.md")
+        got = await service.work_areas.read("wa-a", "work", "report.md")
         try:
             assert got.path.read_bytes() == b"report\n" and got.stable
             assert got.sha256 == hashlib.sha256(b"report\n").hexdigest()
         finally:
             got.path.unlink(missing_ok=True)
         with pytest.raises(FsOpError) as ei:
-            await service.work_areas.read("wa-a", "deliverables", "link.md")
+            await service.work_areas.read("wa-a", "work", "link.md")
         assert ei.value.not_regular
         with pytest.raises(FsOpError) as ei:
             await service.work_areas.read("wa-a", "work", "escape/secret.txt")
         assert ei.value.not_regular
-        listing = await service.work_areas.list_files("wa-a", "deliverables")
+        listing = await service.work_areas.list_files("wa-a", "work")
         assert [f["path"] for f in listing["files"]] == ["report.md"]
-        digests = await service.work_areas.checksums("wa-a", "deliverables", ["report.md", "missing.md"])
+        digests = await service.work_areas.checksums("wa-a", "work", ["report.md", "missing.md"])
         assert digests["schema_version"] == 1
         assert digests["items"][0]["sha256"] == hashlib.sha256(b"report\n").hexdigest()
         assert digests["items"][0]["stable"] is True
@@ -361,7 +362,7 @@ async def test_work_area_isolation_end_to_end(live):
         # ── 9. 释放后工作区保留，下次分配同一工作区能看到 ─────────────────────
         await _sh(a, "echo keep > /workspace/work/keep.txt")
         await service.quiesce(a.sandbox_id)
-        stopped = await service.work_areas.read("wa-a", "deliverables", "report.md")
+        stopped = await service.work_areas.read("wa-a", "work", "report.md")
         try:
             assert stopped.path.read_bytes() == b"report\n" and stopped.stable
         finally:
@@ -517,7 +518,8 @@ async def test_work_area_layout_v2_end_to_end(live):
         assert ".cr" not in ls_self and {"about.md", "skills", "diary"} <= set(ls_self), ls_self
         assert "avatar" not in ls_self and ".staging" not in ls_self, ls_self
         ls_ws = lines[lines.index("LS_WS") + 1 :]
-        assert {"AGENTS.md", "deliverables", "keep.txt"} <= set(ls_ws), ls_ws
+        assert {"AGENTS.md", "keep.txt"} <= set(ls_ws), ls_ws
+        assert "deliverables" not in ls_ws, ls_ws
         assert "CLAUDE.md" not in ls_ws, ls_ws  # #99：不再下发 CLAUDE.md
 
         # #75：/self 上的扩展属性读取返回「不支持」而不是 EIO，`ls -l 文件` 与 `sed -i` 不报 I/O 错误
@@ -554,7 +556,7 @@ async def test_work_area_layout_v2_end_to_end(live):
         code, out = await _sh(
             a,
             "echo lesson > /self/lessons.md && echo w > /workspace/w.txt && "
-            "echo report > /workspace/deliverables/report.md && mkdir -p /tmp/outputs && "
+            "mkdir /workspace/deliverables && echo report > /workspace/deliverables/report.md && mkdir -p /tmp/outputs && "
             "echo spill > /tmp/outputs/a.txt && cat /tmp/outputs/a.txt && sync",
         )
         assert code == 0 and "spill" in out, out
@@ -572,7 +574,7 @@ async def test_work_area_layout_v2_end_to_end(live):
         assert not [o for o in mc.list_objects(bucket, "roles/r1/.cr/", recursive=True) if o.object_name.endswith("/x")]
 
         # ── 5. 归档读取不变；平台文件就地更新后实例立刻看到 ─────────────────────
-        got = await service.work_areas.read("wa-v2", "deliverables", "report.md")
+        got = await service.work_areas.read("wa-v2", "work", "deliverables/report.md")
         try:
             assert got.path.read_bytes() == b"report\n" and got.stable
         finally:

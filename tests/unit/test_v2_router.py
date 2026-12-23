@@ -327,7 +327,7 @@ async def test_file_content_headers_and_cleanup(client, service, with_key, tmp_p
     assert r.headers["x-file-sha256"] == "f" * 64 and r.headers["x-file-stable"] == "1"
     assert r.headers["x-file-mtime-ns"] == "123" and r.headers["x-file-size"] == "6"
     assert not staged.exists()  # 暂存文件随响应删除
-    service.work_areas.read.assert_awaited_with("wa1", "deliverables", "r.md")
+    service.work_areas.read.assert_awaited_with("wa1", "work", "r.md")
 
 
 @pytest.mark.parametrize("code,status", [(3, 404), (2, 400), (4, 409), (1, 500)])
@@ -371,6 +371,19 @@ async def test_checksum_batch_keeps_auth_and_path_guards(client, service, with_k
             "/v2/work-areas/wa1/files/checksums", headers=HEADERS, json={"paths": ["../secret"]},
         )
         assert response.status_code == 400
+
+
+async def test_old_root_is_rejected_by_every_work_area_file_endpoint(client, service, with_key):
+    async with client:
+        base = "/v2/work-areas/wa1"
+        params = {"root": "deliverables"}
+        assert (await client.get(f"{base}/files", params=params, headers=HEADERS)).status_code == 422
+        assert (await client.get(f"{base}/files/content?path=r.md", params=params, headers=HEADERS)).status_code == 422
+        result = await client.post(
+            f"{base}/files/checksums", params=params, json={"paths": ["r.md"]}, headers=HEADERS,
+        )
+        assert result.status_code == 422
+        assert (await client.post(f"{base}/import", params=params, headers=HEADERS)).status_code == 422
 
 
 async def test_file_root_restricted(client, service, with_key):

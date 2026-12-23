@@ -157,12 +157,12 @@ async def test_acquire_creates_instance_with_adr_layout(env):
     binds = {b.target: b for b in kwargs["binds"]}
     assert set(binds) == {
         "/workspace",
-        "/workspace/work", "/workspace/deliverables", "/workspace/inputs", "/workspace/context",
+        "/workspace/work", "/workspace/inputs", "/workspace/context",
         "/workspace/role/skills", "/workspace/role/notes",
     }
     assert binds["/workspace"].read_only
     assert list(binds)[0] == "/workspace"
-    assert not binds["/workspace/work"].read_only and not binds["/workspace/deliverables"].read_only
+    assert not binds["/workspace/work"].read_only
     assert binds["/workspace/inputs"].read_only and binds["/workspace/context"].read_only
     assert binds["/workspace/role/skills"].read_only and binds["/workspace/role/skills"].propagation == "rslave"
     assert not binds["/workspace/role/notes"].read_only
@@ -171,10 +171,12 @@ async def test_acquire_creates_instance_with_adr_layout(env):
     assert json.loads(json.dumps(kwargs["mount_layout"]))[0]["name"] == "skills"
     assert sorted(sidecar.mount_calls) == sorted([SKILLS.key, NOTES.key])
     inst_dir = sidecar.root / "instances" / instance.sandbox_id
+    assert not (inst_dir / "root" / "deliverables").exists()
     assert (inst_dir / "inputs" / "a.txt").read_bytes() == b"A"
     assert (inst_dir / "context" / "README.md").read_text() == "hi"
     report = service.effective_report(instance)
     assert report["cwd"] == "/workspace/work" and report["inputs"] == {"files": 1, "skipped": []}
+    assert "/workspace/deliverables" not in {mount["target"] for mount in report["mounts"]}
     assert report["isolation"]["privileged"] is False and report["isolation"]["storage_credentials"] is False
 
 
@@ -661,13 +663,13 @@ async def test_acquire_v2_binds_five_roots(env):
     assert kwargs["layout_version"] == 2
     binds = {b.target: b for b in kwargs["binds"]}
     assert list(binds) == [
-        "/workspace", "/workspace/deliverables", "/workspace/AGENTS.md",
+        "/workspace", "/workspace/AGENTS.md",
         "/mnt/drive", "/opt/cr", "/self", "/self/diary",
     ]
     work = sidecar.root / "work-areas" / "wa1"
     assert binds["/workspace"].source == str(work / "work") and not binds["/workspace"].read_only
-    assert binds["/workspace/deliverables"].source == str(work / "deliverables")
-    assert not binds["/workspace/deliverables"].read_only
+    assert not (work / "deliverables").exists()
+    assert not (work / "work" / "deliverables").exists()
     assert binds["/workspace/AGENTS.md"].read_only
     assert binds["/mnt/drive"].read_only and binds["/opt/cr"].read_only
     assert not binds["/self"].read_only and binds["/self"].propagation == "rslave"
@@ -682,6 +684,7 @@ async def test_acquire_v2_binds_five_roots(env):
     targets = {m["target"]: m for m in report["mounts"]}
     assert targets["/self"]["exclude"] == ["/.cr/**"] and targets["/self/diary"]["mode"] == "ro"
     assert targets["/workspace"]["mode"] == "rw" and targets["/opt/cr"]["source"] == "context"
+    assert "/workspace/deliverables" not in targets
     assert report["workspace_files"] == {"files": ["AGENTS.md"]}
     assert report["context"] == {"files": ["env/INDEX.md", "tools/INDEX.md"]}
 
@@ -754,9 +757,24 @@ async def test_v2_moves_aside_tenant_entries_that_block_mountpoints(env):
     (work / "keep.md").write_text("keep")
     await service.acquire(_v2spec(mounts=[]))
     names = sorted(p.name for p in work.iterdir())
-    assert "AGENTS.md" not in names and "deliverables" not in names
-    assert {n.split(".moved-")[0] for n in names if ".moved-" in n} == {"AGENTS.md", "deliverables"}
+    assert "AGENTS.md" not in names
+    assert (work / "deliverables").read_text() == "not a dir"
+    assert {n.split(".moved-")[0] for n in names if ".moved-" in n} == {"AGENTS.md"}
     assert (work / "keep.md").read_text() == "keep"
+
+
+async def test_v2_keeps_user_subdirectory_and_leaves_old_host_data_alone(env):
+    service, _, sidecar, _ = env
+    area = sidecar.root / "work-areas" / "wa1"
+    for location, contents in (("work/deliverables", b"mine"), ("deliverables", b"old")):
+        directory = area / location
+        directory.mkdir(parents=True)
+        (directory / "report.md").write_bytes(contents)
+    await service.acquire(_v2spec(mounts=[]))
+    assert (area / "work/deliverables/report.md").read_bytes() == b"mine"
+    assert (area / "deliverables/report.md").read_bytes() == b"old"
+    with pytest.raises(ValueError):
+        await service.work_areas.list_files("wa1", "deliverables")
 
 
 async def test_v2_keeps_regular_tenant_agents_file(env):
@@ -764,7 +782,6 @@ async def test_v2_keeps_regular_tenant_agents_file(env):
     work = sidecar.root / "work-areas" / "wa1" / "work"
     work.mkdir(parents=True)
     (work / "AGENTS.md").write_text("mine")
-    (work / "deliverables").mkdir()
     await service.acquire(_v2spec(mounts=[]))
     assert (work / "AGENTS.md").read_text() == "mine"  # 只读覆盖期间被遮住，内容不动
 
@@ -775,7 +792,6 @@ async def test_v2_removes_leftover_empty_claude_md_mountpoint(env):
     work = sidecar.root / "work-areas" / "wa1" / "work"
     work.mkdir(parents=True)
     (work / "CLAUDE.md").write_bytes(b"")
-    (work / "deliverables").mkdir()
     await service.acquire(_v2spec(mounts=[]))
     assert not (work / "CLAUDE.md").exists()
     targets = [b.target for b in manager.run_wa_container.await_args.kwargs["binds"]]
