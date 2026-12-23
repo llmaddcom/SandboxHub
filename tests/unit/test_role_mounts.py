@@ -1,11 +1,14 @@
 """角色目录挂载并发、共享引用与失败收尾。"""
 
 import asyncio
+import subprocess
+import time
 from collections import Counter
+from pathlib import Path
 
 import pytest
 
-from src.manager.fs_sidecar import RoleMounts
+from src.manager.fs_sidecar import _START_MOUNT, RoleMounts
 from src.models import RoleMountSpec
 
 
@@ -153,6 +156,12 @@ async def test_failure_releases_other_acquired_references() -> None:
     assert mounts.refs() == {}
 
 
+def _rclone(calls: list[list[str]]) -> list[str]:
+    """执行过的命令里 rclone 自己的那段参数。"""
+    call = next(c for c in calls if "rclone" in c)
+    return call[call.index("rclone"):]
+
+
 async def test_sidecar_mount_passes_exclusions_only_for_v2_self(monkeypatch) -> None:
     from unittest.mock import AsyncMock
 
@@ -180,7 +189,8 @@ async def test_sidecar_mount_passes_exclusions_only_for_v2_self(monkeypatch) -> 
     ):
         calls.clear()
         await sidecar.mount(spec)
-        rclone = next(c for c in calls if c[:2] == ["rclone", "mount2"])
+        rclone = _rclone(calls)
+        assert rclone[1] == "mount2"
         assert rclone[2] == f"minio:b/{spec.prefix}"
         tail = [a for i, a in enumerate(rclone) if a == "--exclude" or (i and rclone[i - 1] == "--exclude")]
         assert tail == expect
@@ -209,7 +219,41 @@ async def test_sidecar_mount_command_is_configurable(monkeypatch) -> None:
         monkeypatch.setattr(settings, "RCLONE_MOUNT_COMMAND", command)
         calls.clear()
         await sidecar.mount(spec)
-        assert [c for c in calls if c[0] == "rclone"][0][:2] == ["rclone", command]
+        assert _rclone(calls)[:2] == ["rclone", command]
     monkeypatch.setattr(settings, "RCLONE_MOUNT_COMMAND", "cmount")
     with pytest.raises(RuntimeError, match="rclone_mount_command"):
         await sidecar.mount(spec)
+
+
+def _start(log: Path, point: str, *command: str, limit: str = "5") -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["timeout", limit, "sh", "-c", _START_MOUNT, "mount", str(log), point, *command],
+        capture_output=True, text=True,
+    )
+
+
+def test_start_mount_returns_once_mounted_and_keeps_later_output(tmp_path: Path) -> None:
+    log = tmp_path / "rclone.log"
+    done = _start(log, "/proc", "sh", "-c", "echo 起步; sleep 0.3; echo 运行中")
+    assert (done.returncode, done.stderr) == (0, "")
+    time.sleep(0.8)
+    assert log.read_text() == "起步\n运行中\n"
+
+
+def test_start_mount_reports_why_the_process_quit(tmp_path: Path) -> None:
+    done = _start(tmp_path / "rclone.log", "/no/such/mount", "sh", "-c", "echo 连不上存储 >&2; exit 3")
+    assert done.returncode == 1
+    assert "连不上存储" in done.stderr
+
+
+def test_start_mount_that_never_mounts_is_stopped(tmp_path: Path) -> None:
+    alive = tmp_path / "alive"
+    done = _start(
+        tmp_path / "rclone.log", "/no/such/mount",
+        "sh", "-c", f"while :; do touch {alive}; sleep 0.1; done", limit="1",
+    )
+    assert done.returncode == 124
+    time.sleep(0.3)
+    alive.unlink()
+    time.sleep(0.4)
+    assert not alive.exists()
