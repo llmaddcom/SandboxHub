@@ -8,7 +8,7 @@ acquire 优先复用已有 sandbox（复用前体检，容器已死则驱逐重�
 acquire 携带的网络策略（policy.network.default）每次都会落实：容器不在策略对应的网络上
 就热切网（运行中 disconnect/connect，进程不重启）；policy/apply 批量对在册沙盒做同样的事。
 release 触发后台清理，立即返回 ok。
-ping 提供浅检查（registry 状态）和深检查（TCP 可达性）两种健康检查模式。
+ping 提供浅检查（registry 状态）和深检查（容器 API 是否活着）两种健康检查模式。
 """
 from __future__ import annotations
 
@@ -28,7 +28,6 @@ from src.config import settings
 from src.models import ContainerInfo, NetworkMode, WorkspaceMount, InputFileSpec
 from src.manager.inputs_cache import InputsCache, InputsError, validate_inputs
 from src.manager.paths import require_id
-from src.proxy.forwarder import close_client
 
 router = APIRouter(prefix="/v1/sandboxes")
 
@@ -203,17 +202,11 @@ def _resolve_policy(policy: Optional[PolicySpec]) -> tuple[NetworkMode, Effectiv
 
 async def _ensure_network(info: ContainerInfo, mode: NetworkMode) -> bool:
     """把容器落到策略对应网络；成功返回 True，失败记 warning 返回 False（调用方销毁重建）。"""
-    old_ip = info.container_ip
     try:
         await _container_manager.switch_network(info, mode)
     except Exception as e:
         logger.warning(f"切网失败 | name={info.container_name} | mode={mode} | err={e}")
         return False
-    if info.container_ip != old_ip:
-        try:
-            await close_client(old_ip)
-        except Exception:
-            pass
     return True
 
 
@@ -498,7 +491,7 @@ async def ping_sandbox(sandbox_id: str, deep: bool = False) -> PingResponse:
     检查沙盒健康状态。
 
     deep=false（默认）：浅检查，仅查询 registry 是否存在且 status=ready。
-    deep=true：在浅检查基础上，TCP 探测容器 API 端口是否可达。
+    deep=true：在浅检查基础上，探测容器 API 是否活着。
     """
     record = await _registry.get(sandbox_id)
     if record is None:

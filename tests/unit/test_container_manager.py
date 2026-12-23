@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 from src.manager.container_manager import ContainerManager
@@ -44,21 +46,65 @@ def test_get_container_ip_raises_when_no_ip(mock_docker):
         manager._get_container_ip(container)
 
 
+def _mock_http_client(status_code: int = 200, side_effect: Exception | None = None):
+    client = MagicMock()
+    resp = MagicMock(status_code=status_code)
+    client.get = AsyncMock(return_value=resp) if side_effect is None else AsyncMock(side_effect=side_effect)
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+    return client
+
+
 @pytest.mark.asyncio
-async def test_is_healthy_returns_true_on_connection(mock_docker):
+async def test_is_healthy_returns_true_on_http_200(mock_docker):
     manager = ContainerManager()
-    with patch("asyncio.open_connection", new_callable=AsyncMock) as mock_conn:
-        writer = MagicMock()
-        writer.wait_closed = AsyncMock()
-        mock_conn.return_value = (MagicMock(), writer)
+    client = _mock_http_client(200)
+    with patch("src.manager.container_manager.httpx.AsyncClient", return_value=client) as cls:
         result = await manager.is_healthy("172.17.0.5")
     assert result is True
+    client.get.assert_awaited_once_with("http://172.17.0.5:8000/api/system/health")
+    assert cls.call_args.kwargs["timeout"] == 2.0
+    assert cls.call_args.kwargs["trust_env"] is False
+
+
+@pytest.mark.asyncio
+async def test_is_healthy_returns_false_on_non_200(mock_docker):
+    manager = ContainerManager()
+    client = _mock_http_client(503)
+    with patch("src.manager.container_manager.httpx.AsyncClient", return_value=client):
+        result = await manager.is_healthy("172.17.0.5")
+    assert result is False
+
+
+@pytest.mark.asyncio
+async def test_is_healthy_keeps_a_busy_container_alive(mock_docker):
+    """连上了但没来得及回：不能判死，否则正在跑的任务会随容器一起被销毁。"""
+    async def never_answers(reader, writer):
+        await asyncio.sleep(5)
+
+    server = await asyncio.start_server(never_answers, "127.0.0.1", 0)
+    with patch("src.manager.container_manager.SANDBOX_API_PORT", server.sockets[0].getsockname()[1]):
+        assert await ContainerManager().is_healthy("127.0.0.1", timeout=0.2) is True
+    server.close()
+
+
+@pytest.mark.asyncio
+async def test_is_healthy_rejects_a_port_that_accepts_then_hangs_up(mock_docker):
+    """端口转发先接下连接、容器里服务还没起来（#137）：TCP 能连上，也不算就绪。"""
+    async def hang_up(reader, writer):
+        writer.close()
+
+    server = await asyncio.start_server(hang_up, "127.0.0.1", 0)
+    with patch("src.manager.container_manager.SANDBOX_API_PORT", server.sockets[0].getsockname()[1]):
+        assert await ContainerManager().is_healthy("127.0.0.1") is False
+    server.close()
 
 
 @pytest.mark.asyncio
 async def test_is_healthy_returns_false_on_error(mock_docker):
     manager = ContainerManager()
-    with patch("asyncio.open_connection", side_effect=ConnectionRefusedError):
+    client = _mock_http_client(side_effect=ConnectionRefusedError)
+    with patch("src.manager.container_manager.httpx.AsyncClient", return_value=client):
         result = await manager.is_healthy("172.17.0.5")
     assert result is False
 
