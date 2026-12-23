@@ -8,7 +8,8 @@
 - Hub 自己执行的上限：本模块是唯一出处，校验处从这里取值。
 
 等待类（终端 wait、procs read、``/jobs`` 长轮询）超出会被截断，调用方直接发期望值即可；超出就拒绝的
-（view 页长、context、workspace 文件、指纹批量、self 排除）调用方必须读上报值。
+（view 页长、context、workspace 文件、指纹批量、self 排除）调用方必须读上报值。inputs 的路径与段长超出时
+只跳过该条目（回报在 ``skipped``），调用方可据上报值提前校验。
 """
 from __future__ import annotations
 
@@ -32,6 +33,8 @@ CONTEXT_MAX_FILE_BYTES = 1024 * 1024  # const(protocol): context 单文件字节
 WORKSPACE_FILE_MAX_BYTES = 1024 * 1024  # const(protocol): /workspace 根平台文件单个字节数，超出 400
 CHECKSUMS_MAX_PATHS = 128  # const(protocol): 指纹批量核对一次最多路径数，超出 422
 SELF_EXCLUDE_MAX = 16  # const(protocol): self 挂载附带排除规则条数，超出 400 invalid_mount
+INPUTS_PATH_MAX_CHARS = 1024  # const(protocol): inputs 条目相对路径字符数，超出则跳过该条目并在 skipped 上报
+INPUTS_SEGMENT_MAX_BYTES = 255  # const(protocol): inputs 路径单段 UTF-8 字节数（文件系统 NAME_MAX），超出同上
 
 # 代理读超时须盖住容器最长的一次请求再留回传余量，否则长命令被代理层掐成 502
 PROXY_TIMEOUT_MARGIN_SECONDS = 10  # const(protocol): 响应回传余量
@@ -80,5 +83,9 @@ def report(*, jobs_wait_max: int, list_max_files: int) -> dict:
             "list_max": list_max_files,
             "checksums_max_paths": CHECKSUMS_MAX_PATHS,
             "self_exclude_max": SELF_EXCLUDE_MAX,
+        },
+        "inputs": {
+            "path_max_chars": INPUTS_PATH_MAX_CHARS,
+            "segment_max_bytes": INPUTS_SEGMENT_MAX_BYTES,
         },
     }
