@@ -136,7 +136,8 @@ class InstanceLimits:
         r = self.resources
         kwargs: dict = {"shm_size": f"{r.shm_mb}m"}
         if r.memory_mb:
-            kwargs["mem_limit"] = f"{r.memory_mb}m"
+            # 交换区上限不写时 Docker 再给一倍，实际能用到两倍内存；写成同值就不用交换区。
+            kwargs["mem_limit"] = kwargs["memswap_limit"] = f"{r.memory_mb}m"
         if r.cpus:
             kwargs["nano_cpus"] = round(r.cpus * NANO)
         if r.pids:

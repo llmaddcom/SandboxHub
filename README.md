@@ -940,7 +940,7 @@ does not know these fields gets: no job or quota limit, and resources at the hos
 
 | Field | Enforced by |
 | --- | --- |
-| `limits.memory_mb` / `cpus` / `pids` / `shm_mb` | Docker `mem_limit` / `nano_cpus` / `pids_limit` / `shm_size` when the instance is created |
+| `limits.memory_mb` / `cpus` / `pids` / `shm_mb` | Docker `mem_limit` / `nano_cpus` / `pids_limit` / `shm_size` when the instance is created. The memory limit covers swap too (`memswap_limit` is set to the same value), so an instance cannot use more than `memory_mb` |
 | `jobs.max_lifetime_seconds` | Container kills a terminal job past it, `kill_reason=max_lifetime` (procs are not capped) |
 | `jobs.max_live` | Live terminal jobs per instance; new jobs get `job_limit_reached` when full |
 | `jobs.ledger_retention_seconds` / `log_retention_seconds` | How long ended jobs stay in the job ledgers / their log files stay in the instance |
