@@ -20,7 +20,7 @@
   （activity）据此回报，不依赖内存里的 job 记录。
 - 完成判定：``remain-on-exit`` 下轮询 ``pane_dead`` / ``pane_dead_status``（= 命令退出码，
   信号致死为 128+N）；结束后窗口即销毁，日志保留。
-- ``timeout``：无默认、无上限。到期先 SIGINT，宽限后 SIGKILL 整个进程组。
+- ``timeout``：无默认、无上限。到期先 SIGINT，宽限后 SIGKILL，都发给任务的全部进程。
 - ``wait``：调用方单次最多等待秒数（默认 30，上限 120），到点先返回 running。
 - 按命令注入的环境变量（``env``，SandboxHub#117）：只对这条命令及其子进程生效。值经内存 tmpfs
   里的一次性文件交给包装脚本（脚本读完即删，命令行里只有路径），保存会话环境时剔除这些键，
@@ -97,6 +97,20 @@ _ENV_SKIP = {"_", "PWD", "OLDPWD", "SHLVL", "TMUX", "TMUX_PANE", "LINES", "COLUM
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # 按命令注入的环境变量交给包装脚本的地方：内存 tmpfs，不放 JOB_DIR（v2 实例的 /tmp 绑在宿主工作区目录上）。
 JOB_ENV_DIR = Path("/dev/shm/cr-job-env")  # const(security): 注入的值只过内存，不落宿主盘
+
+
+def session_processes(sid: int) -> set[int]:
+    """会话 ``sid`` 里还活着的进程（僵尸不算）。"""
+    found: set[int] = set()
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            # 进程名可能含空格和 ')'；最后一个 ')' 之后依次是 state、ppid、pgrp、session
+            state, _, _, session = stat.read_text().rsplit(")", 1)[1].split()[:4]
+        except OSError:
+            continue  # 刚退出
+        if int(session) == sid and state not in ("Z", "X", "x"):
+            found.add(int(stat.parent.name))
+    return found
 
 
 def count_marked_processes() -> int:
@@ -329,7 +343,7 @@ class Job:
     # 按命令注入的环境变量的键（只记名字，不留值）：回写会话环境时剔除
     env_keys: tuple[str, ...] = ()
     dead_ticks: int = 0
-    sigkilled: bool = False             # 我方已对进程组发过 SIGKILL（退出码兜底 137）
+    sigkilled: bool = False             # 我方已对它发过 SIGKILL（退出码兜底 137）
     done: asyncio.Event = field(default_factory=asyncio.Event)
     _kill_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -339,7 +353,7 @@ class Job:
 
     @property
     def pid(self) -> int | None:
-        """包装 shell 的 pid，也是 job 的进程组号（job 起步后由包装脚本落盘；极早期可能还没有）。"""
+        """包装 shell 的 pid，也是 job 的会话号 SID（job 起步后由包装脚本落盘；极早期可能还没有）。"""
         return self._read_int(".pid")
 
     @property
@@ -581,7 +595,7 @@ class JobSession:
             st.notes.append(f"⚠️ 上次工作目录 {cwd} 已不存在，已回退到 {self._initial_cwd}")
             cwd = st.cwd = self._initial_cwd
 
-        # exec：不留外层 sh（dash 会另起子进程），包装 shell 的 pid 因此就是进程组号
+        # exec：不留外层 sh（dash 会另起子进程），包装 shell 的 pid 因此就是会话号
         inner = (
             f"exec env {JOB_ACTIVITY_ENV}={job_id} "
             f"/bin/bash --noprofile --norc {shlex.quote(str(base.with_suffix('.run.sh')))} "
@@ -720,29 +734,18 @@ class JobSession:
         job.done.set()
         self._ensure_end_tracker()
         if kill_reason:
-            # 被终止的 job：包装 bash 退出不代表进程组已清空（非交互 shell 的后台子进程
-            # 默认忽略 SIGINT），宽限后 SIGKILL 扫尾整个组
-            asyncio.get_running_loop().create_task(self._sweep_group(job))
+            # 被终止的 job：包装 bash 退出不代表进程都没了（非交互 shell 的后台子进程
+            # 默认忽略 SIGINT），宽限后 SIGKILL 扫尾
+            asyncio.get_running_loop().create_task(self._sweep(job))
 
-    async def _sweep_group(self, job: Job) -> None:
-        if not self._group_alive(job):
+    async def _sweep(self, job: Job) -> None:
+        if job.pid is None or not session_processes(job.pid):
             return
         await asyncio.sleep(KILL_GRACE)
-        self._signal_group(job, signal.SIGKILL, force=True)
-
-    @staticmethod
-    def _group_alive(job: Job) -> bool:
-        pid = job.pid
-        if pid is None:
-            return False
-        try:
-            os.killpg(os.getpgid(pid), 0)
-            return True
-        except (ProcessLookupError, PermissionError):
-            return False
+        self._signal_processes(job, signal.SIGKILL, force=True)
 
     async def _terminate(self, job: Job, reason: str) -> None:
-        """SIGINT 整个进程组，宽限后 SIGKILL。"""
+        """先 SIGINT，宽限后 SIGKILL。"""
         if job.finished:
             return
         job.kill_reason = job.kill_reason or reason
@@ -753,10 +756,10 @@ class JobSession:
             await self._signal(job, signal.SIGKILL)
 
     async def _signal(self, job: Job, sig: signal.Signals) -> None:
-        """向 job 进程组发信号；pid 尚未落盘（刚起步）时退化为 tmux 侧动作。"""
+        """向 job 的全部进程发信号；pid 尚未落盘（刚起步）时退化为 tmux 侧动作。"""
         if job.finished:
             return
-        if self._signal_group(job, sig):
+        if self._signal_processes(job, sig):
             return
         if sig is signal.SIGINT:
             await self.tmux.ok("send-keys", "-t", job.pane_id, "C-c")
@@ -765,8 +768,11 @@ class JobSession:
             await self.tmux.ok("kill-pane", "-t", job.pane_id)
 
     @staticmethod
-    def _signal_group(job: Job, sig: signal.Signals, force: bool = False) -> bool:
-        """向 job 进程组发信号。返回 False 表示 pid 还没落盘、没发出去。"""
+    def _signal_processes(job: Job, sig: signal.Signals, force: bool = False) -> bool:
+        """向 job 会话里的每个进程发信号。返回 False 表示 pid 还没落盘、没发出去。
+
+        不按进程组发：``timeout`` 等命令会自建进程组，按组发会漏掉它们。
+        """
         if job.finished and not force:
             return True
         pid = job.pid
@@ -774,10 +780,16 @@ class JobSession:
             return False
         if sig is signal.SIGKILL:
             job.sigkilled = True
-        try:
-            os.killpg(os.getpgid(pid), sig)
-        except (ProcessLookupError, PermissionError):
-            pass
+        sent: set[int] = set()
+        while fresh := session_processes(pid) - sent:
+            for process in fresh:
+                try:
+                    os.kill(process, sig)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            sent |= fresh
+            if sig is not signal.SIGKILL:
+                break  # 收到 INT / TERM 后起的收尾命令要能跑完；KILL 则追到没有新进程为止
         return True
 
     def _load_state(self, job: Job) -> None:
@@ -1002,7 +1014,7 @@ class JobSession:
 
     async def kill(self, job: Job, sig: str = "INT", reason: str | None = None,
                    by: str | None = None) -> None:
-        """向 job 的进程组发信号；已结束的 job 无操作。``by`` 记录是谁要求终止的（先到先得）。"""
+        """向 job 的全部进程发信号；已结束的 job 无操作。``by`` 记录是谁要求终止的（先到先得）。"""
         if job.finished:
             return
         try:
@@ -1038,7 +1050,7 @@ class JobSession:
         mine = [j for j in self.running if j.session == st.name]
         for job in mine:
             job.kill_reason = job.kill_reason or "restart"
-            self._signal_group(job, signal.SIGKILL)
+            self._signal_processes(job, signal.SIGKILL)
         await self.tmux.ok("kill-session", "-t", f"={st.name}")
         for job in mine:
             await self.wait(job, KILL_GRACE)
@@ -1052,10 +1064,10 @@ class JobSession:
         return "\n".join(notes)
 
     def close(self) -> None:
-        """服务关闭：SIGKILL 仍在跑的 job 进程组并关掉 tmux server。"""
+        """服务关闭：SIGKILL 仍在跑的 job 并关掉 tmux server。"""
         for job in self.running:
             job.kill_reason = job.kill_reason or "shutdown"
-            self._signal_group(job, signal.SIGKILL)
+            self._signal_processes(job, signal.SIGKILL)
         self.tmux.run_sync("kill-server")
 
 
@@ -1142,7 +1154,7 @@ class BashTool:
         return result
 
     def close(self) -> None:
-        """服务关闭：SIGKILL 仍在跑的 job 进程组并关掉 tmux server。"""
+        """服务关闭：SIGKILL 仍在跑的 job 并关掉 tmux server。"""
         if self._session is not None:
             self._session.close()
 

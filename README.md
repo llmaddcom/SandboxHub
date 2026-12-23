@@ -286,8 +286,9 @@ recorded as the job's `killed_by` (first writer wins). Every job payload carries
 descendant may still run) and `detached`.
 
 **Process ID (SandboxHub#141).** While a job runs its payload carries `pid`: the wrapper shell's
-process ID, which is also the job's process group. From another job `kill -- -<pid>` stops the whole
-group (it ends as `exited` with exit code 143) and `tail --pid=<pid> -f /dev/null` waits for it.
+process ID, which is also the job's session ID (SID). From another job `pkill -s <pid>` stops every
+process of the job (it ends as `exited` with exit code 143; use `pkill -9 -s <pid>` if it will not
+stop) and `tail --pid=<pid> -f /dev/null` waits for it.
 `kill <pid>` alone is not enough: the shell acts on the signal only after its foreground command ends.
 `pid` is `null` until the shell has started (a job submitted with `wait: 0` usually returns first;
 the next response has it) and once the job has ended.
