@@ -28,7 +28,6 @@ from src.manager.container_manager import ContainerManager
 from src.manager.registry import SandboxRegistry
 from src.manager.warm_pool import WarmPool
 from src.models import ContainerInfo, ManagedContainer, SandboxRecord
-from src.proxy.forwarder import close_client
 
 # released 记录的保留时长（秒）：兼作「后台清理在途容器」的在册宽限，须大于一次
 # release 清理（clean_and_reset ≤15s + 归还）的最坏耗时。
@@ -157,7 +156,7 @@ class SandboxReconciler:
             age = (now - c.created_at).total_seconds() if c.created_at else 0.0
             if age > settings.ORPHAN_GRACE_SECONDS:
                 logger.warning(f"销毁不在册的孤儿容器 | name={c.container_name}")
-                await self._destroy(c.container_id, c.container_ip)
+                await self._manager.remove_container(c.container_id)
 
         # 3) 在册 ready 但容器已从 Docker 消失（如被手动 docker rm）：驱逐记录。
         managed_running = {c.container_id for c in managed if c.status == "running"}
@@ -167,7 +166,7 @@ class SandboxReconciler:
                     f"沙盒容器已消失，驱逐记录 | id={record.sandbox_id} "
                     f"| name={record.container_info.container_name}"
                 )
-                await self._evict_record(record)
+                await self._registry.evict(record.sandbox_id)
 
         # 3b) 在池但容器已从 Docker 消失（如被手动 docker rm -f）：摘除池记录，
         #     否则 maintain 以为池是满的不再补充、acquire 才能兜底发现。
@@ -195,14 +194,8 @@ class SandboxReconciler:
                     f"沙盒网络对齐 | id={record.sandbox_id} | network={info.network or '?'}->{actual.network} "
                     f"| ip={info.container_ip}->{actual.container_ip}"
                 )
-                old_ip = info.container_ip
                 info.container_ip = actual.container_ip
                 info.network = actual.network
-                if old_ip != actual.container_ip:
-                    try:
-                        await close_client(old_ip)
-                    except Exception:
-                        pass
 
         # 4) 闲置超时的已分配沙盒：自动回收（挂载容器销毁、warm 容器复位回池）。
         #    调用方（createrole）按 (user, role) 幂等 acquire，回收对其透明。
@@ -320,9 +313,7 @@ class SandboxReconciler:
     async def destroy_sandbox(self, record: SandboxRecord) -> None:
         """驱逐在册记录并销毁其容器（复用体检失败 / 失联时的统一出口）。"""
         await self._registry.evict(record.sandbox_id)
-        await self._destroy(
-            record.container_info.container_id, record.container_info.container_ip
-        )
+        await self._manager.remove_container(record.container_info.container_id)
 
     # ── 内部辅助 ─────────────────────────────────────────────────────────────
 
@@ -331,19 +322,4 @@ class SandboxReconciler:
         await self._pool.remove_by_id(container_id)
         for record in self._registry.list_ready():
             if record.container_info.container_id == container_id:
-                await self._evict_record(record)
-
-    async def _evict_record(self, record: SandboxRecord) -> None:
-        await self._registry.evict(record.sandbox_id)
-        try:
-            await close_client(record.container_info.container_ip)
-        except Exception:
-            pass
-
-    async def _destroy(self, container_id: str, container_ip: str) -> None:
-        if container_ip:
-            try:
-                await close_client(container_ip)
-            except Exception:
-                pass
-        await self._manager.remove_container(container_id)
+                await self._registry.evict(record.sandbox_id)

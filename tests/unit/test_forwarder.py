@@ -11,19 +11,6 @@ import httpx
 import pytest
 
 import src.proxy.forwarder as forwarder_module
-from src.proxy.forwarder import close_all_clients, close_client
-
-
-@pytest.mark.asyncio
-async def test_close_client_is_noop():
-    # 转发不再持有常驻连接池；保留函数仅为兼容调用方，不应抛异常
-    await close_client("172.17.0.5")
-    await close_client("1.2.3.4")
-
-
-@pytest.mark.asyncio
-async def test_close_all_clients_is_noop():
-    await close_all_clients()
 
 
 @pytest.mark.asyncio

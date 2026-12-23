@@ -29,7 +29,7 @@
 
 编排只需要能从自己到达容器的 8000。8001、6080、5900、9222 不受每实例 token 保护，能否到达只取决于编排的网络隔离。
 
-健康判定：本仓编排层只做到 8000 的 TCP 连接探测（`src/manager/container_manager.py` 的 `is_healthy`）；版本对账读 `GET /api/system/health` 的 `app_version`（`src/manager/reconciler.py`），该值来自 `images/ubuntu/app/VERSION`。
+健康判定：本仓编排层请求 `GET /api/system/health`，返回 200 算活着，连上了但超时没回也算（`src/manager/container_manager.py` 的 `is_healthy`）；版本对账读 `GET /api/system/health` 的 `app_version`（`src/manager/reconciler.py`），该值来自 `images/ubuntu/app/VERSION`。
 
 ## 3. 环境变量
 

@@ -630,21 +630,25 @@ class ContainerManager:
         await asyncio.to_thread(self._stop_and_remove_sync, container_id)
 
     async def is_healthy(self, container_ip: str, timeout: float = 2.0) -> bool:
-        """HTTP 探测容器 API 是否真正就绪（GET /api/system/health 返回 200）。
+        """容器 API 是否活着：GET /api/system/health 返回 200，或者连上了只是没来得及回。
 
-        不能只做 TCP 握手：容器对外发布端口后，转发代理会先 accept，容器内 uvicorn
-        可能尚未启动；TCP 可连但 HTTP 请求会被直接断开。
+        不能只做 TCP 握手：端口经宿主发布时，转发代理会先 accept，容器内 uvicorn 可能还没启动，
+        随后的请求会被直接断开。
         """
         url = f"http://{container_ip}:{SANDBOX_API_PORT}/api/system/health"
         try:
-            async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+            # 容器 API 是明文 http。verify=False 省掉每次新建 client 约 12 ms 的证书加载
+            async with httpx.AsyncClient(timeout=timeout, trust_env=False, verify=False) as client:
                 resp = await client.get(url)
-                return resp.status_code == 200
+            return resp.status_code == 200
+        except httpx.ReadTimeout:
+            # 服务卡住或很忙。判死会让调用方销毁容器，正在跑的任务也一起没了
+            return True
         except Exception:
             return False
 
     async def wait_healthy(self, container_ip: str, timeout: int = 30) -> bool:
-        """轮询直到 HTTP 健康检查通过或超时，返回是否成功。"""
+        """轮询直到健康或超时，返回是否成功。"""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         while loop.time() < deadline:

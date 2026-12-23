@@ -65,7 +65,7 @@ from src.models import (
     normalize_mount_target,
     normalize_self_exclude,
 )
-from src.proxy.forwarder import SANDBOX_TOKEN_HEADER, close_client
+from src.proxy.forwarder import SANDBOX_TOKEN_HEADER
 
 # 未声明 layout_version 的请求按 v1 处理（引入 v2 之前的调用方）；能力里的 ``layout_version`` 也报 1，
 # 新调用方看 ``layout_versions``（#71：报最高版会让只认 1 的已发布后端拒绝整个 Hub）。
@@ -909,14 +909,8 @@ class WorkAreaService:
         info = instance.container_info
         if info is None:
             return
-        old_ip = info.container_ip
         await self._manager.switch_wa_network(info, mode)
         instance.network_mode = mode
-        if info.container_ip != old_ip:
-            try:
-                await close_client(old_ip)
-            except Exception:
-                pass
 
     async def _apply_views(
         self,
@@ -1227,10 +1221,6 @@ class WorkAreaService:
             if info is not None:
                 if instance.status == "ready" and reason not in _UNREACHABLE_REASONS:
                     await self.activity(instance)
-                try:
-                    await close_client(info.container_ip)
-                except Exception:
-                    pass
                 await self._manager.remove_container(info.container_id)
             self.jobs.settle_sandbox(instance.work_area_id, instance.sandbox_id, time.time())
         finally:
@@ -1306,13 +1296,8 @@ class WorkAreaService:
                 await self._discard(instance, "container_gone")
                 continue
             if actual.container_ip and actual.container_ip != info.container_ip:
-                old_ip = info.container_ip
                 info.container_ip = actual.container_ip
                 info.network = actual.network or info.network
-                try:
-                    await close_client(old_ip)
-                except Exception:
-                    pass
             ttl = settings.WORK_AREA_IDLE_BACKSTOP_TTL
             if ttl > 0 and (now - instance.last_active_at).total_seconds() > ttl:
                 await self._discard(instance, "idle_backstop_ttl")

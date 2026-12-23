@@ -3,9 +3,8 @@
 HTTP 透传转发器
 
 职责：将 /v1/sandboxes/{id}/proxy/{path} 的请求原样转发给容器的 :8000/{path}。
-每个请求独立创建 AsyncClient、用完即关，不复用跨请求连接：容器重建后 IP 可能被
-Docker 复用，常驻连接池会把旧连接或旧 base_url 带到新容器上，导致重建后的首个
-请求被断开（SandboxHub#137）。
+每个请求独立创建 AsyncClient、用完即关：容器重建后 IP 会被 Docker 复用，按 IP 留着的
+连接可能落到别的容器上（SandboxHub#137）。
 """
 from __future__ import annotations
 
@@ -30,7 +29,7 @@ _SKIP_RESP_HEADERS = {"transfer-encoding", "content-encoding"}
 
 
 def _get_client(container_ip: str) -> httpx.AsyncClient:
-    """为单次转发创建独立 client（不跨请求复用连接）。"""
+    """为单次转发创建独立 client。"""
     return httpx.AsyncClient(
         base_url=f"http://{container_ip}:{SANDBOX_API_PORT}",
         # 读超时须覆盖终端单次请求的最长时长（旧契约 timeout 上限 300s；job 契约
@@ -39,25 +38,9 @@ def _get_client(container_ip: str) -> httpx.AsyncClient:
         timeout=httpx.Timeout(
             settings.PROXY_READ_TIMEOUT, connect=settings.PROXY_CONNECT_TIMEOUT
         ),
-        limits=httpx.Limits(max_keepalive_connections=0, max_connections=1),
+        # 容器 API 是明文 http。verify=False 省掉每次新建约 12 ms 的证书加载
+        verify=False,
     )
-
-
-async def _close_quietly(client: httpx.AsyncClient) -> None:
-    try:
-        await client.aclose()
-    except Exception:
-        pass
-
-
-async def close_client(container_ip: str) -> None:
-    """兼容保留：转发不再持有常驻连接池，无需清理。"""
-    return
-
-
-async def close_all_clients() -> None:
-    """兼容保留：转发不再持有常驻连接池，无需清理。"""
-    return
 
 
 async def forward(
@@ -134,7 +117,7 @@ async def forward(
             detail="代理转发失败，已触发沙盒体检。若持续失败请重新 acquire。",
         )
     finally:
-        await _close_quietly(client)
+        await client.aclose()
 
 
 def _error_response(status_code: int, **payload: str) -> Response:

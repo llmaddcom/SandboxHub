@@ -55,44 +55,25 @@ class WarmPool:
             await self._destroy_mounted(container_info)
             return
         if container_info.env_injected:
-            try:
-                from src.proxy.forwarder import close_client
-                await close_client(container_info.container_ip)
-            except Exception:
-                pass
             await self._manager.remove_container(container_info.container_id)
             logger.info(f"env 注入容器已销毁（不入池）| ip={container_info.container_ip}")
             return
         # 被策略切到隔离网的容器先切回联网态再入池（池内容器统一在 SANDBOX_NETWORK，
         # 下一次 acquire 按策略再切）；切不回去就销毁。
         if container_info.network and container_info.network != settings.SANDBOX_NETWORK:
-            old_ip = container_info.container_ip
             try:
                 await self._manager.switch_network(container_info, "allow")
-                from src.proxy.forwarder import close_client
-                await close_client(old_ip)
             except Exception as e:
-                logger.warning(f"归还前切回联网态失败，销毁 | ip={old_ip} | err={e}")
+                logger.warning(f"归还前切回联网态失败，销毁 | ip={container_info.container_ip} | err={e}")
                 await self._manager.remove_container(container_info.container_id)
                 return
         try:
             await self._manager.clean_and_reset(container_info.container_ip)
-            # 关闭上一租户的连接池，防止跨租户连接复用
-            try:
-                from src.proxy.forwarder import close_client
-                await close_client(container_info.container_ip)
-            except Exception:
-                pass
             async with self._lock:
                 self._pools[container_info.sandbox_type].append(container_info)
             logger.info(f"容器归还 pool | ip={container_info.container_ip} | type={container_info.sandbox_type}")
         except Exception as e:
             logger.warning(f"容器归还 pool 失败，将销毁 | ip={container_info.container_ip} | err={e}")
-            try:
-                from src.proxy.forwarder import close_client
-                await close_client(container_info.container_ip)
-            except Exception:
-                pass
             await self._manager.remove_container(container_info.container_id)
 
     async def _destroy_mounted(self, container_info: ContainerInfo) -> None:
@@ -103,11 +84,6 @@ class WarmPool:
             )
         except Exception as e:
             logger.warning(f"卸载工作区失败（继续销毁）| ip={container_info.container_ip} | err={e}")
-        try:
-            from src.proxy.forwarder import close_client
-            await close_client(container_info.container_ip)
-        except Exception:
-            pass
         await self._manager.remove_container(container_info.container_id)
         logger.info(f"挂载容器已销毁 | ip={container_info.container_ip}")
 

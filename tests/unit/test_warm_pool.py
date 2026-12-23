@@ -1,5 +1,5 @@
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 from src.manager.warm_pool import WarmPool
 from src.models import ContainerInfo
 
@@ -51,10 +51,8 @@ async def test_available_count(mock_manager):
 async def test_release_cleans_and_returns_to_pool(mock_manager):
     pool = WarmPool(mock_manager)
     container = make_container()
-    with patch("src.proxy.forwarder.close_client", new_callable=AsyncMock) as mock_close:
-        await pool.release(container)
+    await pool.release(container)
     mock_manager.clean_and_reset.assert_awaited_once_with(container.container_ip)
-    mock_close.assert_awaited_once_with(container.container_ip)
     assert pool.available_count("ubuntu") == 1
 
 
@@ -64,8 +62,7 @@ async def test_release_destroys_env_injected_container(mock_manager):
     pool = WarmPool(mock_manager)
     container = make_container()
     container.env_injected = True
-    with patch("src.proxy.forwarder.close_client", new_callable=AsyncMock):
-        await pool.release(container)
+    await pool.release(container)
     mock_manager.remove_container.assert_awaited_once_with(container.container_id)
     mock_manager.clean_and_reset.assert_not_awaited()
     assert pool.available_count("ubuntu") == 0
@@ -94,9 +91,7 @@ async def test_release_destroys_container_on_clean_failure(mock_manager):
     pool = WarmPool(mock_manager)
     container = make_container()
     mock_manager.clean_and_reset.side_effect = RuntimeError("clean failed")
-    with patch("src.proxy.forwarder.close_client", new_callable=AsyncMock) as mock_close:
-        await pool.release(container)
-    mock_close.assert_awaited_once_with(container.container_ip)
+    await pool.release(container)
     mock_manager.remove_container.assert_awaited_once_with(container.container_id)
     assert pool.available_count("ubuntu") == 0
 

@@ -44,7 +44,7 @@ async def proxy_request(sandbox_id: str, path: str, request: Request) -> Respons
     _registry.touch(sandbox_id)
     response = await forward(record.container_info.container_ip, path, request)
     if response.status_code == 502 and _reconciler is not None:
-        # 转发失败可能是容器已死：后台体检（内部有 TCP 探测兜底，容器仍可达则不动），
+        # 转发失败可能是容器已死：后台体检（先探测，容器 API 还活着就不动），
         # 死则驱逐销毁，让下一次 acquire 立即重建。
         asyncio.create_task(_reconciler.evict_if_dead(sandbox_id))
     return response
