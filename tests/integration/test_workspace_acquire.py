@@ -155,6 +155,10 @@ async def test_file_center_manifest_is_readonly_scoped_and_revocable(tmp_path, m
     assert await sandboxes_router._prepare_inputs(request) == str(view)
     assert not (view / "version-a/report.txt").exists()
     assert json.loads((view / "INDEX.json").read_text()) == []
+    # 单个条目名字过长只跳过它自己，索引里也不列（#133）
+    request.inputs = [_input(), {**_input(), "path": "长" * 86 + ".txt"}]
+    await sandboxes_router._prepare_inputs(request)
+    assert [row["path"] for row in json.loads((view / "INDEX.json").read_text())] == ["version-a/report.txt"]
     request.inputs = [{**_input(), "key": "file-center/other/version-a/report.txt"}]
     with pytest.raises(ValueError, match="不属于"):
         await sandboxes_router._prepare_inputs(request)

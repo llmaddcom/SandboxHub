@@ -6,10 +6,13 @@ import json
 import os
 import time
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
+from minio.error import S3Error
 
-from src.manager.inputs_cache import InputsCache, InputsError
+from src.manager.inputs_cache import InputEntryError, InputsCache, InputsError
+from src.manager.paths import public_error
 from src.manager.work_areas import InstanceDirs
 from src.models import InputFileSpec
 from src.config import settings
@@ -38,7 +41,10 @@ class FakeMinio:
     def get_object(self, bucket: str, key: str):
         self.calls.append((bucket, key))
         if (bucket, key) not in self.objects:
-            raise RuntimeError(f"NoSuchKey {bucket}/{key}")
+            raise S3Error(
+                response=MagicMock(), code="NoSuchKey", message="Object does not exist",
+                resource=key, request_id="req", host_id="host",
+            )
         return _Response(self.objects[(bucket, key)])
 
 
@@ -82,7 +88,7 @@ async def test_materialize_links_blobs_and_writes_manifest(cache_and_client):
         client.objects[(s.bucket, s.key)] = data
     inst = root / "instances" / "sb_1"
     result = await cache.materialize(inst, "u1", specs)
-    assert result == {"files": 2, "bytes": len(a) + len(b)}
+    assert result == {"files": 2, "bytes": len(a) + len(b), "skipped": []}
     view = inst / "inputs"
     assert (view / "a.txt").read_bytes() == a and (view / "docs" / "b.md").read_bytes() == b
     blob = cache.blob_path("u1", specs[0].sha256)
@@ -95,6 +101,121 @@ async def test_materialize_links_blobs_and_writes_manifest(cache_and_client):
     await cache.materialize(inst, "u1", specs[:1])
     assert client.calls == []
     assert not (view / "docs").exists() and (view / "a.txt").exists()
+
+
+async def test_name_close_to_name_max_is_linked(cache_and_client):
+    """#133：241–255 字节的合法文件名照常投影（临时名定长，不拼原名）。"""
+    cache, client, root = cache_and_client
+    names = ["长" * 80 + ".txt", "x" * 255]  # 244 字节、255 字节
+    specs = [_spec(f"uploads/{name}", name.encode()[:8], key=f"k{i}") for i, name in enumerate(names)]
+    for s, name in zip(specs, names):
+        client.objects[(s.bucket, s.key)] = name.encode()[:8]
+    inst = root / "instances" / "sb_1"
+    result = await cache.materialize(inst, "u1", specs)
+    assert result["files"] == 2 and result["skipped"] == []
+    assert sorted(p.name for p in (inst / "inputs" / "uploads").iterdir()) == sorted(names)  # 没有残留临时名
+
+
+async def test_unacceptable_entries_are_skipped_and_reported(cache_and_client):
+    """#133：路径过长、段过长、含控制字符只跳过该条目，其余照常投影。"""
+    cache, client, root = cache_and_client
+    deep = "/".join(f"{i:02d}" + "深" * 82 for i in range(17)) + "/deep.txt"  # 17 层、每层 84 个字符
+    wide = "docs/" + "宽" * 86 + ".txt"  # 单段 262 字节（88 个字符）
+    bad = {deep: "path_too_long", wide: "segment_too_long", "tab\tname.txt": "control_chars"}
+    specs = [_spec("ok/a.txt", b"A", key="ka")] + [_spec(p, b"B", key=f"k{i}") for i, p in enumerate(bad)]
+    for s in specs:
+        client.objects[(s.bucket, s.key)] = b"A" if s.key == "ka" else b"B"
+    inst = root / "instances" / "sb_1"
+    result = await cache.materialize(inst, "u1", specs)
+    assert result["files"] == 1 and result["bytes"] == 1
+    assert {item["path"]: item["reason"] for item in result["skipped"]} == bad
+    assert all(item["message"] and str(root) not in item["message"] for item in result["skipped"])
+    view = inst / "inputs"
+    assert [p.relative_to(view).as_posix() for p in view.rglob("*") if p.is_file()] == ["ok/a.txt"]
+    assert sorted(p.name for p in view.iterdir()) == ["ok"]  # 被跳过的条目不留空目录
+    assert json.loads((inst / "inputs.json").read_text()) == {"ok/a.txt": specs[0].sha256}
+    assert client.calls.count(("b", "ka")) == 1 and len(client.calls) == 1  # 被跳过的条目不下载
+
+    # 条目恢复正常后，回报清空
+    result = await cache.materialize(inst, "u1", specs[:1])
+    assert result["skipped"] == []
+
+
+async def test_host_path_limit_skips_only_that_entry(cache_and_client):
+    """#133：字符数、段长都在上限内，加上宿主前缀后超出文件系统路径上限（PATH_MAX）的条目同样只跳过自己。"""
+    cache, client, root = cache_and_client
+    long_path = "/".join(["😀" * 63] * 16)  # 1023 个字符、4047 字节，每段 252 字节
+    specs = [_spec("a.txt", b"A", key="ka"), _spec(long_path, b"B", key="kb")]
+    client.objects[("b", "ka")], client.objects[("b", "kb")] = b"A", b"B"
+    inst = root / "instances" / "sb_1"
+    assert len(os.fsencode(inst / "inputs" / long_path)) > 4096
+    result = await cache.materialize(inst, "u1", specs)
+    assert result["files"] == 1
+    assert [(item["path"], item["reason"]) for item in result["skipped"]] == [(long_path, "path_too_long")]
+    assert str(root) not in json.dumps(result["skipped"], ensure_ascii=False)
+    assert sorted(p.name for p in (inst / "inputs").iterdir()) == ["a.txt"]
+
+
+async def test_entry_without_usable_content_is_skipped(cache_and_client):
+    """#133：对象不存在、内容与清单不符重试也一样，只跳过该条目；内容不符的数据不进缓存。"""
+    cache, client, root = cache_and_client
+    good, tampered, missing = _spec("ok.txt", b"ok"), _spec("x.txt", b"expected"), _spec("y.txt", b"y")
+    client.objects[(good.bucket, good.key)] = b"ok"
+    client.objects[(tampered.bucket, tampered.key)] = b"tampered"
+    inst = root / "instances" / "sb_1"
+    result = await cache.materialize(inst, "u1", [tampered, missing, good])
+    assert result["files"] == 1
+    assert {item["path"]: item["reason"] for item in result["skipped"]} == {
+        "x.txt": "content_mismatch", "y.txt": "object_missing",
+    }
+    assert [p.name for p in (inst / "inputs").iterdir()] == ["ok.txt"]
+    assert not cache.blob_path("u1", tampered.sha256).exists()
+    assert not list(cache.blob_path("u1", tampered.sha256).parent.glob("*.part"))
+
+
+async def test_storage_failure_fails_the_manifest_without_host_path(cache_and_client, monkeypatch):
+    """对象存储不可达、缓存盘写不进去不是某个条目的问题：整份失败、可重试，错误不带宿主路径。"""
+    cache, client, root = cache_and_client
+    spec = _spec("x.txt", b"x")
+    for failure, text in (
+        (ConnectionError("connection refused"), "connection refused"),
+        (OSError(28, "No space left on device", str(cache.blob_path("u1", spec.sha256))), "No space left on device"),
+    ):
+        monkeypatch.setattr(client, "get_object", MagicMock(side_effect=failure))
+        with pytest.raises(InputsError, match="下载失败") as ei:
+            await cache.materialize(root / "instances" / "sb_1", "u1", [spec])
+        assert not isinstance(ei.value, InputEntryError)
+        assert text in str(ei.value) and str(root) not in str(ei.value)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("bind source /data/hub/instances/sb_1/inputs missing", "bind source <path> missing"),
+        ("invalid mount '/srv/a b':'/x'", "invalid mount '<path> b':'<path>'"),
+        ("mkdir /var/lib/docker/overlay2/ab: no space left", "mkdir <path> no space left"),
+        ("key=roles/r1 err：/data/x，请重试", "key=roles/r1 err：<path>，请重试"),
+        ("http+docker://localhost/v1.54/containers/create", "http+docker://localhost/v1.54/containers/create"),
+        ("minio:bucket/roles/r1 不存在", "minio:bucket/roles/r1 不存在"),
+    ],
+)
+def test_public_error_masks_absolute_paths_only(text, expected):
+    assert public_error(RuntimeError(text)) == expected
+
+
+def test_manifest_level_errors_still_raise():
+    from src.manager.inputs_cache import validate_inputs
+
+    for specs in (
+        [_spec("a.txt", b"A"), _spec("a.txt", b"B")],
+        [_spec("a", b"A"), _spec("a/b.txt", b"B")],
+        [InputFileSpec("a.txt", "b", "k", "z" * 64, 1)],
+        [_spec("a/../b.txt", b"A")],
+        [_spec("/abs.txt", b"A")],
+        [_spec("x" * 2000 + "/../b.txt", b"A")],
+    ):
+        with pytest.raises(ValueError):
+            validate_inputs(specs)
 
 
 async def test_materialize_replaces_changed_version(cache_and_client):
@@ -110,20 +231,6 @@ async def test_materialize_replaces_changed_version(cache_and_client):
     await cache.materialize(inst, "u1", [s2])
     assert (view_dir / "f.txt").read_bytes() == v2
     assert os.stat(view_dir).st_ino == inode_before  # 目录不换 inode（实例 bind 指向它）
-
-
-async def test_hash_mismatch_and_download_errors_raise_inputs_error(cache_and_client):
-    cache, client, root = cache_and_client
-    spec = _spec("x.txt", b"expected")
-    client.objects[(spec.bucket, spec.key)] = b"tampered"
-    with pytest.raises(InputsError, match="校验失败"):
-        await cache.materialize(root / "instances" / "sb_1", "u1", [spec])
-    assert not cache.blob_path("u1", spec.sha256).exists()
-    assert not list(cache.blob_path("u1", spec.sha256).parent.glob("*.part"))
-
-    missing = _spec("y.txt", b"y", key="absent")
-    with pytest.raises(InputsError, match="下载失败"):
-        await cache.materialize(root / "instances" / "sb_1", "u1", [missing])
 
 
 async def test_blobs_are_per_user(cache_and_client):
