@@ -40,9 +40,9 @@ from src.config import SANDBOX_API_PORT, settings
 from src.manager.container_manager import Bind, ContainerManager
 from src.manager.fs_sidecar import FsSidecar, RoleMounts
 from src.manager import layouts
-from src.manager.inputs_cache import InputsCache, InputsError, validate_inputs
+from src.manager.inputs_cache import InputsCache, InputsError, read_skipped, validate_inputs
 from src.manager.netguard import NetGuard, SelfTest
-from src.manager.paths import valid_id, valid_mount_name, valid_prefix
+from src.manager.paths import public_error, valid_id, valid_mount_name, valid_prefix
 from src.manager.wa_jobs import JOB_ORIGIN_HEADER, JobLedger, iso_utc, parse_report
 from src.manager.wa_registry import LimitExceeded, WorkAreaRegistry
 from src.manager.work_areas import InstanceDirs, TmpPolicy, WorkAreas, validate_workspace_files
@@ -485,7 +485,10 @@ class WorkAreaService:
                     for m in instance.mounts
                 ],
             ],
-            "inputs": {"files": input_files},
+            "inputs": {
+                "files": input_files,
+                "skipped": read_skipped(self.dirs.path(instance.sandbox_id)),
+            },
             "context": {"files": context_files},
             "isolation": {
                 "privileged": False,
@@ -580,7 +583,9 @@ class WorkAreaService:
                     f"v2 实例创建失败 | work_area={spec.work_area_id} | err={exc}"
                 )
                 raise WorkAreaError(
-                    503, "instance_start_failed", f"实例创建失败：{exc}"
+                    503,
+                    "instance_start_failed",
+                    f"实例创建失败：{public_error(exc)}",
                 ) from exc
             self._record_limits(instance, spec, "now", reasons)
             return instance, False
@@ -647,8 +652,9 @@ class WorkAreaService:
             try:
                 await self._apply_network(existing, spec.network_mode)
             except Exception as exc:
+                logger.error(f"网络策略切换失败 | id={existing.sandbox_id} | err={exc}")
                 raise WorkAreaError(
-                    503, "network_switch_failed", f"网络策略切换失败：{exc}"
+                    503, "network_switch_failed", f"网络策略切换失败：{public_error(exc)}"
                 ) from exc
             await self._apply_views(
                 existing, spec.inputs, spec.context, spec.workspace_files

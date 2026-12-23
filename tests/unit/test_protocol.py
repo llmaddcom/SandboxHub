@@ -51,6 +51,7 @@ def test_report_shape_is_the_contract():
         "context": {"max_files": 64, "max_file_bytes": 1048576},
         "workspace_files": {"max_file_bytes": 1048576},
         "files": {"list_max": 5000, "checksums_max_paths": 128, "self_exclude_max": 16},
+        "inputs": {"path_max_chars": 1024, "segment_max_bytes": 255},
     }
 
 
