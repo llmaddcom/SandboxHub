@@ -256,7 +256,7 @@ curl -X POST http://localhost:8088/v1/sandboxes/acquire \
 curl -X POST http://localhost:8088/v1/sandboxes/sb_abc123/proxy/api/terminal/execute \
   -H "Content-Type: application/json" \
   -d '{"command": "pip install openai-whisper", "wait": 60}'
-# → {"job_id": "j_01K…", "status": "running", "exit_code": null, "output": "…到目前为止…",
+# → {"job_id": "j_01K…", "status": "running", "pid": 4711, "exit_code": null, "output": "…到目前为止…",
 #    "cursor": 4096, "log_path": "/tmp/cr-jobs/j_01K….log", "kill_reason": null, "success": true}
 
 # 长轮询：从 cursor 起取增量输出；job 已结束立即返回
@@ -277,9 +277,11 @@ curl -X POST http://localhost:8088/v1/sandboxes/sb_abc123/proxy/api/terminal/kil
 
 **后台任务（SandboxHub#90）**：调用方不再等的 job 称为 detached——`execute` 带 `"background": true`（立即返回；不带 `wait` 时按 `wait=0`，不走旧契约的阻塞），或对在跑的 job 调 `POST /api/terminal/detach {"job_id"}`（幂等，已结束的无操作）。detached 的 job 结束时**不回写**会话的 cwd / 导出环境（否则会盖掉之后前台命令留下的状态），前台跑完的照旧回写。`POST /api/terminal/input {"job_id", "text", "enter": true, "cursor"?}` 把 `text` 按字面输入到在跑 job 的终端（不解释按键名），`enter` 为真时再按回车，返回输入之后的增量输出；job 不存在回 404，已结束回 409。`kill` 可带 `by`（`model` | `user` | `platform`），记为 job 的 `killed_by`（先到先得）。job 响应都带 `exit_code`、`kill_reason`、`killed_by`、`ended_at`（epoch 秒，job 或其带标记的后代可能还在跑时为 `null`）与 `detached`。
 
+**进程号（SandboxHub#141）**：在跑的 job 响应带 `pid`，即包装 shell 的进程号，也是这个 job 的会话号（SID）。在另一个 job 里用 `pkill -s <pid>` 停掉它的全部进程（结束状态是 `exited`、退出码 143），还不停用 `pkill -9 -s <pid>`，用 `tail --pid=<pid> -f /dev/null` 等它结束。只 `kill <pid>` 不够：shell 要等前台命令跑完才处理信号。shell 还没起步时 `pid` 为 `null`（`wait: 0` 提交时多半如此，下一次响应就有），job 结束后也为 `null`。
+
 **按命令注入环境变量（SandboxHub#117）**：`execute` 与 `execute/stream` 收 `"env": {"名字": "值", …}`（字符串到字符串，省略或 `null` = 不注入；job 契约、旧形态、`background` 都认）。这些变量只在这条命令及其子进程里可见，命令转后台（`background` 或 `detach`）后照常有效，直到进程结束。它们不进会话：同会话的下一条命令看不到，保存的会话环境（`.env`）剔除这些名字（会话里已有的同名变量，如早先 `export` 的，本条命令以 `env` 为准，之后也从会话里去掉）。值不出现在命令行（`ps`）、`.sh` / `.envin` / `.origin` / `.result` 里，命令自己不打印就不进日志：容器 app 把它们写进 `/dev/shm/cr-job-env/` 下的一次性 `0600` 文件（内存，不是绑在工作区上的 `/tmp`）交给包装脚本，脚本读完即删、再跑命令。键须是合法变量名，且不是终端自管的变量（`PWD`、`OLDPWD`、`SHLVL`、`TMUX`、`TMUX_PANE`、`LINES`、`COLUMNS`、`_`、`CR_SANDBOX_JOB_ID`、`SANDBOX_API_TOKEN`、`__cr_*`），值不得含 NUL，否则回 `400`，报错只带键名、不带值。`GET /v2/capabilities` 以 `shell_env: 1` 标识这一代契约（与电脑端 hello 能力位同名同义）；旧镜像会静默忽略 `env`，只在 `shell_env >= 1` 时才发。Hub 转发时请求体原样透传。
 
-v2 的 `GET /v2/work-areas/{id}/jobs` 每条任务同样带这四个结果字段；实例停止或删除时仍未结束、也没有退出码与原因的任务记 `kill_reason: "instance_gone"`。响应带 `cursor`；`?wait=<秒>&since=<cursor>` 为长轮询：`since` 之后有任务结束即返回，否则等满 `wait`（上限 `work_area.jobs_wait_max`，默认 60，`0` = 不限，经 `protocol.jobs_feed.wait_max_seconds` 上报），不带 `wait` 时立即返回。`GET /v2/capabilities` 以 `terminal_jobs: 2` 标识这一代契约。任务存活上限、在跑数、清单与日志保留期由电脑策略的 `jobs` 块随 acquire 下发（默认全 0 = 不限）。
+v2 的 `GET /v2/work-areas/{id}/jobs` 每条任务同样带这四个结果字段；实例停止或删除时仍未结束、也没有退出码与原因的任务记 `kill_reason: "instance_gone"`。响应带 `cursor`；`?wait=<秒>&since=<cursor>` 为长轮询：`since` 之后有任务结束即返回，否则等满 `wait`（上限 `work_area.jobs_wait_max`，默认 60，`0` = 不限，经 `protocol.jobs_feed.wait_max_seconds` 上报），不带 `wait` 时立即返回。`GET /v2/capabilities` 以 `terminal_jobs: 3` 标识这一代契约（`2` = 没有 `pid`，其余相同）。任务存活上限、在跑数、清单与日志保留期由电脑策略的 `jobs` 块随 acquire 下发（默认全 0 = 不限）。
 
 `POST /api/file/view` 支持 `max_chars`（默认 16000）与 `column`（默认 0）。返回 `path`、`next_offset`、`next_column`、`truncated` 与 `total_lines`；后者仅读到文件末尾时可知，否则为 null。按返回位置继续，超长单行可能仍在同一 `next_offset`，须同时传回 `next_column`。读取在后台线程中逐片进行，不将整文件载入内存；页正文不再叠加固定截断，调用方也应保留该分页结果。旧客户端仍可从正文末尾取得准确续读参数。二进制文件（前 8 KiB 含 NUL 字节，或是 zip/OLE2/PDF 文件头）直接返回 400，`detail` 为 `查看文件失败: binary_file: <路径> 是二进制文件，不能按文本查看（codec can't decode）`，不再返回带行号的乱码。
 
@@ -454,14 +456,15 @@ Ubuntu 容器对外暴露 40+ REST 接口和 30+ MCP 工具，主要分类：
 
 ### 电脑策略与协议上限（v2，SandboxHub#111）
 
-产品限制归平台：后端每次 `POST /v2/work-areas/{id}/acquire` 带一份电脑策略，Hub 照做并在响应里回显 `effective_limits`。全部默认 0 = 不限，不认识这些字段的旧后端不发，就是全 0。
+产品限制归平台：后端每次 `POST /v2/work-areas/{id}/acquire` 带一份电脑策略，Hub 照做并在响应里回显 `effective_limits`。全部默认 0，不认识这些字段的旧后端不发，也是全 0：任务与配额不限，资源取下面的宿主天花板。
 
 - 请求：`limits`（平铺：`memory_mb`、`cpus`、`pids`、`shm_mb`，shm 为 0 取 `host.default_shm_mb`）、`jobs`（`max_lifetime_seconds`、`max_live`、`ledger_retention_seconds`、`log_retention_seconds`）、`quota`（`max_per_role`、`max_per_user`，占名额时原子执行，超限 409 `role_limit` / `user_limit`）。
 - 回显：`effective_limits = {schema_version, limits, jobs, quota, applied, reasons}`。值在建实例时定下：复用时值相同直接用（`applied=now`）；值不同且空闲就重建（`policy_changed`，工作区与 `/tmp` 保留）；正忙就保留旧实例、回显它实际在用的值，`applied=next_instance`。Hub 重启后从 HostConfig 与任务 env 读回实际值。
-- 宿主天花板（`config/system.yaml` 的 `host.*`，0 = 不封顶）：`max_instances`（整台宿主的实例数，满了 409 `host_limit`）、`ceiling_cpus` / `ceiling_memory_mb` / `ceiling_pids` / `ceiling_shm_mb`、`default_shm_mb`（2048，须大于 0）。请求 0 取天花板，天花板 0 取请求，都不为 0 取较小值，截断写进 `reasons`。最后再按宿主实际能力（Docker 报的核数与内存、内核 `pid_max`，`/dev/shm` 计入内存）截断并写明（如「cpus 64 超过宿主核数 32，已按宿主核数截断」），不让 acquire 失败：一个配错的值不能让所有用户都申请不到电脑。
+- 宿主天花板（`config/system.yaml` 的 `host.*`，0 = 不封顶）：`max_instances`（整台宿主的实例数，默认 0，满了 409 `host_limit`）、`ceiling_cpus`（默认 4 核）/ `ceiling_memory_mb`（8192）/ `ceiling_pids`（8192）/ `ceiling_shm_mb`（2048）、`default_shm_mb`（2048，须大于 0）。资源天花板默认就有，平台没下发或下发 0 时一台电脑也拖不垮整机；后端默认下发的 2 核、4 GiB、4096 个进程都在其下，不受影响。改天花板不动正在跑的实例：和其他策略变化一样在新建时生效，解析后数值不同的空闲实例在下次 acquire 时重建。宿主内存不大于 `ceiling_memory_mb` 时要调小它，否则一台实例仍可能用光内存。请求 0 取天花板，天花板 0 取请求，都不为 0 取较小值，截断写进 `reasons`。最后再按宿主实际能力（Docker 报的核数与内存、内核 `pid_max`，`/dev/shm` 计入内存）截断并写明（如「cpus 64 超过宿主核数 32，已按宿主核数截断」），不让 acquire 失败：一个配错的值不能让所有用户都申请不到电脑。
 - 工作区软上限与空闲回收归平台；`/usage` 只报用量。
 - 容器时区：v2 acquire 的 `env` 在新建实例的容器时注入，复用实例时忽略。createrole 以 `{"TZ": "<IANA 名>"}` 下发用户时区；镜像里写死的 `TZ=Asia/Shanghai` 只在没下发 `TZ` 时生效。
-- `GET /v2/capabilities` 上报 `computer_policy: 1` 与 `protocol`（终端等待 120 秒、超时 300 秒、输出首尾各 25600 字节，procs 读取等待与字节上限，`/jobs` 长轮询上限，view 页长 256..1000000，context 64 个文件 / 单个 1 MiB，workspace 文件 1 MiB，文件列表上限、指纹批量 128、self 排除 16）。声明在 `src/protocol.py`，容器侧的值由 `tests/unit/test_protocol.py` 与 `images/ubuntu/app` 逐项对比。等待类超出会被截断，其余超出即拒绝。旧后端仍可读 `limits` 兼容块（不下发时的实际值，全 0）。
+- `GET /v2/capabilities` 上报 `computer_policy: 1` 与 `protocol`（终端等待 120 秒、超时 300 秒、输出首尾各 25600 字节，procs 读取等待与字节上限，`/jobs` 长轮询上限，view 页长 256..1000000，context 64 个文件 / 单个 1 MiB，workspace 文件 1 MiB，文件列表上限、指纹批量 128、self 排除 16，inputs 路径 1024 字符 / 单段 255 字节）。声明在 `src/protocol.py`，容器侧的值由 `tests/unit/test_protocol.py` 与 `images/ubuntu/app` 逐项对比。等待类超出会被截断，inputs 超出只跳过该条目，其余超出即拒绝。旧后端仍可读 `limits` 兼容块（不下发时的实际值，全 0）。
+- 被跳过的 inputs（#133）：单个条目用不了只跳过它自己，其余照常投影、实例照建，不再让整台创建失败。acquire 回应和 `GET /v2/sandboxes/{id}` 的 `effective.inputs.skipped`、`PUT /v2/sandboxes/{id}/inputs` 回应的 `skipped` 逐条给出 `{path, reason, message}`，`path` 与请求里的原样一致；`reason` 为 `path_too_long`、`segment_too_long`、`control_chars`、`object_missing`（对象不存在）或 `content_mismatch`（大小或 sha256 与清单不符）。它描述当前视图：复用实例且不带 `inputs` 时照样报出，换新清单后重算，`[]` = 没有跳过。清单本身的错误（绝对路径、`.` / `..`、重复、文件兼作目录、哈希格式不对）仍回 400 `invalid_inputs`；对象存储读不到回 422 `inputs_unavailable`，可重试。
 - `GET /v2/capabilities` 上报 `mount_targets: 1`：v2 acquire 的每个角色挂载项可带 `"target": "/绝对路径"`，即平台指定的容器内挂载位置（只在 `mount_targets >= 1` 时才发；不带则沿用默认的 `/self`、`/self/diary`）。须是规范化的绝对路径（每段只含 `[A-Za-z0-9._-]`，不含 `.`、`..`，没有多余或结尾的 `/`，不超过 255 字符）；不得落在 `/workspace`、`/mnt/drive`、`/opt/cr`、`/tmp` 之内或盖住它们，不得落在容器系统目录（`/proc`、`/sys`、`/dev`、`/etc`、`/usr`、`/bin`、`/sbin`、`/lib`、`/lib64`、`/boot`、`/run`、`/var`、`/root`）之内；挂载之间可以父子叠加，不能相同；布局 v1 不收。不合规回 400 `invalid_mount`。只要有挂载带了 `target`，`SANDBOX_READONLY_ROOTS`、`SANDBOX_HIDDEN_ROOTS`（`self` 位置下的各排除目录）与 `CR_SKILLS_DIR`（`<self 位置>/skills`）就按实际位置给出；`target` 变了按挂载变化处理，重建实例。
 
 ---

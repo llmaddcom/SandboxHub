@@ -40,9 +40,9 @@ from src.config import SANDBOX_API_PORT, settings
 from src.manager.container_manager import Bind, ContainerManager
 from src.manager.fs_sidecar import FsSidecar, RoleMounts
 from src.manager import layouts
-from src.manager.inputs_cache import InputsCache, InputsError, validate_inputs
+from src.manager.inputs_cache import InputsCache, InputsError, read_skipped, validate_inputs
 from src.manager.netguard import NetGuard, SelfTest
-from src.manager.paths import valid_id, valid_mount_name, valid_prefix
+from src.manager.paths import public_error, valid_id, valid_mount_name, valid_prefix
 from src.manager.wa_jobs import JOB_ORIGIN_HEADER, JobLedger, iso_utc, parse_report
 from src.manager.wa_registry import LimitExceeded, WorkAreaRegistry
 from src.manager.work_areas import InstanceDirs, TmpPolicy, WorkAreas, validate_workspace_files
@@ -70,8 +70,9 @@ from src.proxy.forwarder import SANDBOX_TOKEN_HEADER, close_client
 # 未声明 layout_version 的请求按 v1 处理（引入 v2 之前的调用方）；能力里的 ``layout_version`` 也报 1，
 # 新调用方看 ``layout_versions``（#71：报最高版会让只认 1 的已发布后端拒绝整个 Hub）。
 LAYOUT_VERSION = layouts.V1.version
-# 终端任务契约代次，经 /v2/capabilities 的 ``terminal_jobs`` 上报（SandboxHub#90）
-TERMINAL_JOBS_VERSION = 2
+# 终端任务契约代次，经 /v2/capabilities 的 ``terminal_jobs`` 上报：2 = 后台任务与结果回报（SandboxHub#90），
+# 3 = 在跑的任务响应带 pid（SandboxHub#141）
+TERMINAL_JOBS_VERSION = 3
 # 按命令注入环境变量的契约代次，经 ``shell_env`` 上报（SandboxHub#117；与电脑端 hello 能力位同名同义）：
 # 1 = 终端 execute / execute/stream 收 ``env``，只对这条命令生效，不进会话环境、命令行与作业记录
 SHELL_ENV_VERSION = 1
@@ -117,7 +118,7 @@ class AcquireSpec:
     context: Optional[dict[str, str]] = None
     env: Optional[dict[str, str]] = None
     network_mode: NetworkMode = "allow"
-    # 电脑策略（资源、任务、配额）：不认识这项能力的调用方不发，即全 0 = 不限（加宿主天花板兜底）
+    # 电脑策略（资源、任务、配额）：不认识这项能力的调用方不发，即全 0（资源由宿主天花板兜底）
     limits: ComputerLimits = field(default_factory=ComputerLimits)
     layout_version: int = LAYOUT_VERSION
     # 布局 v2：/workspace 根的只读平台文件（AGENTS.md）；None = 不变
@@ -485,7 +486,10 @@ class WorkAreaService:
                     for m in instance.mounts
                 ],
             ],
-            "inputs": {"files": input_files},
+            "inputs": {
+                "files": input_files,
+                "skipped": read_skipped(self.dirs.path(instance.sandbox_id)),
+            },
             "context": {"files": context_files},
             "isolation": {
                 "privileged": False,
@@ -580,7 +584,9 @@ class WorkAreaService:
                     f"v2 实例创建失败 | work_area={spec.work_area_id} | err={exc}"
                 )
                 raise WorkAreaError(
-                    503, "instance_start_failed", f"实例创建失败：{exc}"
+                    503,
+                    "instance_start_failed",
+                    f"实例创建失败：{public_error(exc)}",
                 ) from exc
             self._record_limits(instance, spec, "now", reasons)
             return instance, False
@@ -647,8 +653,9 @@ class WorkAreaService:
             try:
                 await self._apply_network(existing, spec.network_mode)
             except Exception as exc:
+                logger.error(f"网络策略切换失败 | id={existing.sandbox_id} | err={exc}")
                 raise WorkAreaError(
-                    503, "network_switch_failed", f"网络策略切换失败：{exc}"
+                    503, "network_switch_failed", f"网络策略切换失败：{public_error(exc)}"
                 ) from exc
             await self._apply_views(
                 existing, spec.inputs, spec.context, spec.workspace_files

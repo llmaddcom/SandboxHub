@@ -121,7 +121,7 @@ class InputFileModel(BaseModel):
     size: int = Field(ge=0)
 
 
-# ── 电脑策略（SandboxHub#111）：缺省或 0 = 不限；Hub 按宿主天花板截断后执行，响应回显 effective_limits ──
+# ── 电脑策略（SandboxHub#111）：缺省或 0 = 平台不限，资源由宿主天花板兜底；响应回显 effective_limits ──
 
 
 class LimitsModel(BaseModel):

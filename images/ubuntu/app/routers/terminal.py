@@ -4,7 +4,7 @@
 接口列表：
 - POST /api/terminal/execute:        在会话的 tmux session 里开窗口跑命令，最多等 wait 秒后返回 job 状态
 - POST /api/terminal/wait:           从 cursor 起取 job 增量输出，最多等 wait 秒
-- POST /api/terminal/kill:           向 job 进程组发 INT / KILL（可带 by：谁要求终止的）
+- POST /api/terminal/kill:           向 job 的全部进程发 INT / TERM / KILL（可带 by：谁要求终止的）
 - POST /api/terminal/detach:         把在跑的 job 标成 detached（调用方不再等它；幂等）
 - POST /api/terminal/input:          向 job 的终端输入文本（交互式程序）
 - POST /api/terminal/execute/stream: SSE 流式执行（旧契约，保留）
@@ -33,6 +33,7 @@ send-keys / capture-pane / kill-window -t <job_id>`` 与仍在跑的 job 交互�
 
 兼容：请求体不带 ``wait`` 字段 = 旧契约（阻塞至结束，timeout 默认 30s / 上限 300s，
 响应含 success/output/error/system）。带 ``wait`` = job 契约（timeout 无默认、无上限）。
+在跑的 job 响应带 ``pid``（SandboxHub#141）：包装 shell 的进程号，也是会话号（SID）。
 两种形态的响应字段是同一超集，调用方按需取用。
 """
 
@@ -87,7 +88,7 @@ class ExecuteRequest(BaseModel):
         default=None,
         gt=0.0,
         description=(
-            "命令总时限（秒）。job 契约下无默认、无上限，到期 SIGINT→SIGKILL 前台进程组，"
+            "命令总时限（秒）。job 契约下无默认、无上限，到期 SIGINT→SIGKILL 它的全部进程，"
             "不传 = 跑到命令自己结束；旧契约下默认 30s、上限 300s。"
         ),
     )
@@ -121,6 +122,10 @@ class JobResponse(BaseModel):
     job_id: str = Field(description="job 标识；也是其 tmux 窗口名（tmux ... -t <job_id>）")
     tmux_session: str = Field(default="", description="job 所在的 tmux session 名")
     status: str = Field(description="running | exited | killed")
+    pid: int | None = Field(
+        default=None,
+        description="在跑的 job 的包装 shell 进程号，也是会话号（pkill -s <pid> 停掉它的全部进程）；还没起步或已结束为 null",
+    )
     exit_code: int | None = Field(default=None, description="命令退出码；未结束为 null")
     output: str = Field(default="", description="本次返回的输出片段（head/tail 截断）")
     cursor: int = Field(description="下次 /wait 的起始字节偏移（日志文件当前大小）")
@@ -217,6 +222,8 @@ def _job_payload(job: Job, start: int = 0) -> dict:
         "job_id": job.id,
         "tmux_session": job.session,
         "status": job.status,
+        # 结束后进程号可能已被系统分给别的进程，不再回报
+        "pid": None if job.finished else job.pid,
         "exit_code": job.exit_code,
         "output": output,
         "cursor": cursor,
@@ -312,7 +319,7 @@ async def wait_job(request: WaitRequest):
 
 @router.post("/kill", response_model=JobResponse, summary="终止 job")
 async def kill_job(request: KillRequest):
-    """向 job 的前台进程组发信号（INT 温和、KILL 强制）。已结束的 job 无操作。
+    """向 job 的全部进程发信号（INT 温和、KILL 强制）。已结束的 job 无操作。
     调用方在用户「停止」时调用，保证没有 timeout 的命令不会在用户离开后继续跑。"""
     tool = get_bash_tool()
     try:

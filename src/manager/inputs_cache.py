@@ -12,6 +12,7 @@ inputs 视图：用户 blob 本地缓存 + 每实例硬链接目录（ADR 0025�
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import os
@@ -24,17 +25,56 @@ from typing import Callable, Iterable, Optional
 
 from loguru import logger
 
+from src import protocol
 from src.config import settings
-from src.manager.paths import require_id, split_relative
+from src.manager.paths import public_error, require_id
 from src.models import InputFileSpec
 
 _CHUNK = 1024 * 1024
 _SHA_HEX = frozenset("0123456789abcdef")
 MANIFEST = "inputs.json"
+SKIPPED = "inputs-skipped.json"
+
+_SKIP_MESSAGES = {
+    "path_too_long": f"路径超过 {protocol.INPUTS_PATH_MAX_CHARS} 个字符或宿主文件系统的路径长度上限",
+    "segment_too_long": f"路径中有一段超过 {protocol.INPUTS_SEGMENT_MAX_BYTES} 字节",
+    "control_chars": "路径含控制字符",
+    "object_missing": "对象存储里没有这个文件的内容",
+    "content_mismatch": "对象存储里的内容与清单的大小或 sha256 不符",
+}
+
+
+def _skip(path: str, reason: str) -> dict:
+    return {"path": path, "reason": reason, "message": _SKIP_MESSAGES[reason]}
+
+
+def _path_problem(path: str) -> Optional[str]:
+    """用户数据带来的单条目级路径问题（跳过该条目，不让整份清单失败）；None = 可用。
+    结构性错误（绝对路径、空段、``.``/``..``、NUL）是调用方的错，抛 ValueError。"""
+    if not isinstance(path, str) or not path or path.startswith("/") or "\x00" in path:
+        raise ValueError("inputs 路径非法：须为非空相对路径")
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError("inputs 路径非法：含空段或 . / ..")
+    if len(path) > protocol.INPUTS_PATH_MAX_CHARS:
+        return "path_too_long"
+    if any(len(part.encode("utf-8", "surrogatepass")) > protocol.INPUTS_SEGMENT_MAX_BYTES for part in parts):
+        return "segment_too_long"
+    if any(ord(ch) < 0x20 for ch in path):
+        return "control_chars"
+    return None
 
 
 class InputsError(RuntimeError):
-    pass
+    """整份清单这次投影不了（对象存储不可达等），可重试。"""
+
+
+class InputEntryError(InputsError):
+    """只有这一个条目取不到内容，重试也一样：``materialize`` 跳过它，不让整台实例创建失败。"""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 def _minio_client():
@@ -48,26 +88,46 @@ def _minio_client():
     )
 
 
-def validate_inputs(files: Iterable[InputFileSpec]) -> list[InputFileSpec]:
+def partition_inputs(files: Iterable[InputFileSpec]) -> tuple[list[InputFileSpec], list[dict]]:
+    """拆成（可投影的条目，被跳过的条目）。路径过长、段过长、含控制字符只跳过该条目；
+    清单本身的错误（路径结构非法、重复、冲突、哈希或对象信息不完整）仍抛 ValueError。"""
     seen: set[str] = set()
     out: list[InputFileSpec] = []
+    skipped: list[dict] = []
     for spec in files:
-        split_relative(spec.path)
         if spec.path in seen:
             raise ValueError(f"inputs 路径重复：{spec.path}")
+        seen.add(spec.path)
         if len(spec.sha256) != 64 or not set(spec.sha256) <= _SHA_HEX:
             raise ValueError(f"inputs sha256 非法：{spec.path}")
         if spec.size < 0 or not spec.bucket or not spec.key:
             raise ValueError(f"inputs 条目不完整：{spec.path}")
-        seen.add(spec.path)
+        problem = _path_problem(spec.path)
+        if problem:
+            skipped.append(_skip(spec.path, problem))
+            continue
         out.append(spec)
     # 一个路径不能既是文件又是另一个文件的父目录
-    for path in seen:
+    accepted = {spec.path for spec in out}
+    for path in accepted:
         parts = path.split("/")
         for i in range(1, len(parts)):
-            if "/".join(parts[:i]) in seen:
+            if "/".join(parts[:i]) in accepted:
                 raise ValueError(f"inputs 路径冲突：{path}")
-    return out
+    return out, skipped
+
+
+def validate_inputs(files: Iterable[InputFileSpec]) -> list[InputFileSpec]:
+    """清单级校验；返回可投影的条目（单条目级的路径问题见 ``partition_inputs``）。"""
+    return partition_inputs(files)[0]
+
+
+def read_skipped(instance_dir: Path) -> list[dict]:
+    try:
+        data = json.loads((instance_dir / SKIPPED).read_text())
+    except (FileNotFoundError, ValueError):
+        return []
+    return data if isinstance(data, list) else []
 
 
 class InputsCache:
@@ -108,8 +168,9 @@ class InputsCache:
             response.release_conn()
         if hasher.hexdigest() != spec.sha256 or size != spec.size:
             tmp.unlink(missing_ok=True)
-            raise InputsError(
-                f"blob 校验失败 | key={spec.key} | 期望 {spec.sha256}/{spec.size} 实得 {hasher.hexdigest()}/{size}"
+            raise InputEntryError(
+                "content_mismatch",
+                f"blob 校验失败 | key={spec.key} | 期望 {spec.sha256}/{spec.size} 实得 {hasher.hexdigest()}/{size}",
             )
         os.chmod(tmp, 0o444)
         os.replace(tmp, dest)
@@ -126,7 +187,10 @@ class InputsCache:
                 except InputsError:
                     raise
                 except Exception as exc:
-                    raise InputsError(f"blob 下载失败 | key={spec.key} | err={exc}") from exc
+                    if getattr(exc, "code", None) == "NoSuchKey":
+                        raise InputEntryError("object_missing", f"blob 不存在 | key={spec.key}") from exc
+                    logger.error(f"inputs blob 下载失败 | key={spec.key} | err={exc}")
+                    raise InputsError(f"blob 下载失败 | key={spec.key} | err={public_error(exc)}") from exc
                 logger.info(f"inputs blob 已缓存 | user={user_id} | sha256={spec.sha256[:12]} | size={spec.size}")
         return path
 
@@ -150,12 +214,24 @@ class InputsCache:
     async def materialize(
         self, instance_dir: Path, user_id: str, files: Iterable[InputFileSpec]
     ) -> dict:
-        """把实例的 inputs 视图同步为 ``files``；先备齐 blob，再就地增删硬链接。"""
-        specs = validate_inputs(files)
-        blobs = {spec.path: await self.ensure_blob(user_id, spec) for spec in specs}
-        return await asyncio.to_thread(self._sync_view, instance_dir, specs, blobs)
+        """把实例的 inputs 视图同步为 ``files``；先备齐 blob，再就地增删硬链接。
 
-    def _sync_view(self, instance_dir: Path, specs: list[InputFileSpec], blobs: dict[str, Path]) -> dict:
+        返回 ``{"files", "bytes", "skipped"}``；``skipped`` 是没进视图的条目（``path`` / ``reason`` / ``message``）。
+        """
+        specs, skipped = partition_inputs(files)
+        blobs: dict[str, Path] = {}
+        for spec in specs:
+            try:
+                blobs[spec.path] = await self.ensure_blob(user_id, spec)
+            except InputEntryError as exc:
+                skipped.append(_skip(spec.path, exc.reason))
+        available = [spec for spec in specs if spec.path in blobs]
+        return await asyncio.to_thread(self._sync_view, instance_dir, available, blobs, skipped)
+
+    def _sync_view(
+        self, instance_dir: Path, specs: list[InputFileSpec], blobs: dict[str, Path], skipped: list[dict]
+    ) -> dict:
+        skipped = list(skipped)
         view = instance_dir / "inputs"
         view.mkdir(parents=True, exist_ok=True, mode=0o755)
         manifest_path = instance_dir / MANIFEST
@@ -173,24 +249,47 @@ class InputsCache:
                 entry.unlink(missing_ok=True)
         self._prune_empty_dirs(view)
 
+        linked: list[InputFileSpec] = []
         for spec in specs:
             target = view / spec.path
             blob = blobs[spec.path]
-            if target.exists():
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-            tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.link")
+            # 临时名定长，不拼原名：原名贴近 NAME_MAX 时也不超长
+            tmp = target.with_name(f".{uuid.uuid4().hex}.link")
             try:
-                os.link(blob, tmp)
-            except FileNotFoundError as exc:
-                raise InputsError(f"blob 已被淘汰，请重试 | path={spec.path}") from exc
-            os.replace(tmp, target)
-            self._touch(blob)
+                if not target.exists():
+                    target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                    try:
+                        os.link(blob, tmp)
+                    except FileNotFoundError as exc:
+                        raise InputsError(f"blob 已被淘汰，请重试 | path={spec.path}") from exc
+                    os.replace(tmp, target)
+                    self._touch(blob)
+            except OSError as exc:
+                if exc.errno != errno.ENAMETOOLONG:
+                    raise
+                # 字符数在上限内、但加上宿主前缀后超出文件系统路径上限：只跳过这一条
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                skipped.append(_skip(spec.path, "path_too_long"))
+                continue
+            linked.append(spec)
+        if len(linked) != len(specs):
+            self._prune_empty_dirs(view)
 
         tmp_manifest = manifest_path.with_suffix(".json.tmp")
-        tmp_manifest.write_text(json.dumps({s.path: s.sha256 for s in specs}, ensure_ascii=False))
+        tmp_manifest.write_text(json.dumps({s.path: s.sha256 for s in linked}, ensure_ascii=False))
         os.replace(tmp_manifest, manifest_path)
-        return {"files": len(specs), "bytes": sum(s.size for s in specs)}
+        # 落盘：Hub 重启、inputs 不变的复用时，生效报告仍要报出被跳过的条目
+        skipped_path = instance_dir / SKIPPED
+        tmp_skipped = skipped_path.with_suffix(".json.tmp")
+        tmp_skipped.write_text(json.dumps(skipped, ensure_ascii=False))
+        os.replace(tmp_skipped, skipped_path)
+        if skipped:
+            reasons = sorted({item["reason"] for item in skipped})
+            logger.warning(f"inputs 条目被跳过 | instance={instance_dir.name} | count={len(skipped)} | reasons={reasons}")
+        return {"files": len(linked), "bytes": sum(s.size for s in linked), "skipped": skipped}
 
     @staticmethod
     def _prune_empty_dirs(view: Path) -> None:

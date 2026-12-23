@@ -99,7 +99,7 @@ def _ok_caps() -> Capabilities:
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "WORK_AREA_ENABLED", True)
     monkeypatch.setattr(settings, "ORPHAN_GRACE_SECONDS", 60)
-    # 宿主天花板全不封顶，shm 默认 2048（与仓内 system.yaml 一致）
+    # 宿主天花板全不封顶，只看请求值；默认天花板的行为由专门的用例设置
     for name in ("HOST_MAX_INSTANCES", "HOST_CEILING_CPUS", "HOST_CEILING_MEMORY_MB", "HOST_CEILING_PIDS", "HOST_CEILING_SHM_MB"):
         monkeypatch.setattr(settings, name, 0)
     monkeypatch.setattr(settings, "HOST_DEFAULT_SHM_MB", 2048)
@@ -175,7 +175,7 @@ async def test_acquire_creates_instance_with_adr_layout(env):
     assert (inst_dir / "inputs" / "a.txt").read_bytes() == b"A"
     assert (inst_dir / "context" / "README.md").read_text() == "hi"
     report = service.effective_report(instance)
-    assert report["cwd"] == "/workspace/work" and report["inputs"] == {"files": 1}
+    assert report["cwd"] == "/workspace/work" and report["inputs"] == {"files": 1, "skipped": []}
     assert "/workspace/deliverables" not in {mount["target"] for mount in report["mounts"]}
     assert report["isolation"]["privileged"] is False and report["isolation"]["storage_credentials"] is False
 
@@ -274,6 +274,47 @@ async def test_dead_mount_on_reuse_rebuilds(env):
     second, reused = await service.acquire(_spec(mounts=[SKILLS]))
     assert not reused and second.sandbox_id != first.sandbox_id
     assert sidecar.unmount_calls == [SKILLS.key] and sidecar.mount_calls.count(SKILLS.key) == 2
+
+
+async def test_unacceptable_inputs_do_not_fail_the_instance(env):
+    """#133：一个超长文件名、一条超长路径都不让实例创建失败；被跳过的条目出现在生效报告里。"""
+    service, _, sidecar, minio = env
+    long_name = "uploads/" + "长" * 80 + ".txt"  # 文件名 244 字节，合法
+    deep = "/".join(f"{i:02d}" + "深" * 82 for i in range(17)) + "/deep.txt"
+    instance, reused = await service.acquire(
+        _spec(inputs=[_input(minio, "a.txt", b"A"), _input(minio, long_name, b"L"), _input(minio, deep, b"D")])
+    )
+    assert not reused
+    view = sidecar.root / "instances" / instance.sandbox_id / "inputs"
+    assert (view / "a.txt").read_bytes() == b"A" and (view / long_name).read_bytes() == b"L"
+    report = service.effective_report(instance)["inputs"]
+    assert report["files"] == 2
+    assert [(item["path"], item["reason"]) for item in report["skipped"]] == [(deep, "path_too_long")]
+
+    # 后端清单不变时不再发 inputs：复用的回应照样报出被跳过的条目
+    again, reused = await service.acquire(_spec())
+    assert reused and service.effective_report(again)["inputs"] == report
+
+    result = await service.update_inputs(instance.sandbox_id, [_input(minio, "a.txt", b"A")])
+    assert result["skipped"] == [] and service.effective_report(instance)["inputs"] == {"files": 1, "skipped": []}
+
+
+async def test_create_failure_message_has_no_host_path(env):
+    """#133：实例创建失败的错误信息不带宿主绝对路径。"""
+    service, manager, sidecar, _ = env
+    host_file = sidecar.root / "instances" / "sb_x" / "inputs" / "f"
+    manager.run_wa_container = AsyncMock(
+        side_effect=OSError(28, "No space left on device", str(sidecar.root / "inputs-cache" / "u1" / "x"), None, str(host_file))
+    )
+    with pytest.raises(WorkAreaError) as ei:
+        await service.acquire(_spec())
+    assert ei.value.reason == "instance_start_failed"
+    assert str(sidecar.root) not in ei.value.message and "No space left on device" in ei.value.message
+
+    manager.run_wa_container = AsyncMock(side_effect=RuntimeError(f"bind source {host_file} missing"))
+    with pytest.raises(WorkAreaError) as ei:
+        await service.acquire(_spec())
+    assert str(sidecar.root) not in ei.value.message and "missing" in ei.value.message
 
 
 async def test_inputs_failure_on_reuse_keeps_instance(env):
@@ -1032,6 +1073,29 @@ async def test_host_ceiling_truncates_and_explains(env, monkeypatch):
     other, _ = await service.acquire(_spec(wa="wa2"))
     assert other.effective_limits["limits"] == {"memory_mb": 256, "cpus": 1.0, "pids": 1000, "shm_mb": 32}
     assert other.effective_limits["reasons"] == []
+
+
+async def test_new_ceilings_leave_existing_instances_alone(env, monkeypatch):
+    """Hub 升级后有了默认天花板：以前不封顶的实例照常收养，忙时原样保留，空闲后再申请才重建成封顶的。"""
+    service, manager, sidecar, _ = env
+    manager.list_managed.return_value = [_managed("sb_a", "wa1", mounts=())]
+    (sidecar.root / "instances" / "sb_a").mkdir(parents=True)
+    for name, value in (("CPUS", 4.0), ("MEMORY_MB", 8192), ("PIDS", 8192), ("SHM_MB", 2048)):
+        monkeypatch.setattr(settings, f"HOST_CEILING_{name}", value)
+    await service.startup()
+    assert service.registry.get("sb_a").limits == UNSENT
+    manager.remove_container.assert_not_awaited()
+
+    service.activity.return_value = BUSY
+    kept, reused = await service.acquire(_spec())
+    assert reused and kept.sandbox_id == "sb_a" and kept.effective_limits["applied"] == "next_instance"
+    assert kept.effective_limits["limits"] == {"memory_mb": 0, "cpus": 0.0, "pids": 0, "shm_mb": 2048}
+    manager.remove_container.assert_not_awaited()
+
+    service.activity.return_value = {"known": True, "idle": True}
+    fresh, reused = await service.acquire(_spec())
+    assert not reused and fresh.effective_limits["applied"] == "now" and fresh.effective_limits["reasons"] == []
+    assert fresh.effective_limits["limits"] == {"memory_mb": 8192, "cpus": 4.0, "pids": 8192, "shm_mb": 2048}
 
 
 async def test_policy_beyond_host_capacity_still_creates(env):

@@ -329,8 +329,8 @@ class Settings(BaseSettings):
     MOUNT_READY_INTERVAL: float = 0.5
     GATEWAY_MINIO_FORWARD: bool = True
     WORK_AREA_ENABLED: bool = True
-    DOCKER_IMAGE_CODE_V2: str = "sandbox-code:2026.12.04-1"
-    DOCKER_IMAGE_UBUNTU_V2: str = "sandbox-ubuntu:2026.12.04-1"
+    DOCKER_IMAGE_CODE_V2: str = "sandbox-code:2026.12.23-1"
+    DOCKER_IMAGE_UBUNTU_V2: str = "sandbox-ubuntu:2026.12.23-1"
     DOCKER_IMAGE_FS: str = "sandbox-fs:2026.12.15-1"
     WORK_AREA_JOBS_WAIT_MAX: int = 60
     WORK_AREA_IDLE_BACKSTOP_TTL: int = 86400
@@ -340,10 +340,10 @@ class Settings(BaseSettings):
     WORK_AREA_LIST_MAX_FILES: int = 5000
     WORK_AREA_USAGE_CACHE_SECONDS: int = 15
     HOST_MAX_INSTANCES: int = Field(default=0, ge=0)
-    HOST_CEILING_CPUS: float = Field(default=0.0, ge=0)
-    HOST_CEILING_MEMORY_MB: int = Field(default=0, ge=0)
-    HOST_CEILING_PIDS: int = Field(default=0, ge=0)
-    HOST_CEILING_SHM_MB: int = Field(default=0, ge=0)
+    HOST_CEILING_CPUS: float = Field(default=4.0, ge=0)
+    HOST_CEILING_MEMORY_MB: int = Field(default=8192, ge=0)
+    HOST_CEILING_PIDS: int = Field(default=8192, ge=0)
+    HOST_CEILING_SHM_MB: int = Field(default=2048, ge=0)
     HOST_DEFAULT_SHM_MB: int = Field(default=2048, gt=0)
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
