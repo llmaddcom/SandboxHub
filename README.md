@@ -249,7 +249,7 @@ container (`tail` / `grep` it from the sandbox); the `output` field is head/tail
 curl -X POST http://localhost:8088/v1/sandboxes/sb_abc123/proxy/api/terminal/execute \
   -H "Content-Type: application/json" \
   -d '{"command": "pip install openai-whisper", "wait": 60, "session": "conv-42"}'
-# → {"job_id": "j_01K…", "tmux_session": "conv-42", "status": "running", "exit_code": null,
+# → {"job_id": "j_01K…", "tmux_session": "conv-42", "status": "running", "pid": 4711, "exit_code": null,
 #    "output": "…so far…", "cursor": 4096, "log_path": "/tmp/cr-jobs/j_01K….log",
 #    "kill_reason": null, "success": true}
 
@@ -284,6 +284,14 @@ it returns the output produced since the input (or from `cursor`), `404` for an 
 recorded as the job's `killed_by` (first writer wins). Every job payload carries `exit_code`,
 `kill_reason`, `killed_by`, `ended_at` (epoch seconds, `null` while the job or a marked
 descendant may still run) and `detached`.
+
+**Process ID (SandboxHub#141).** While a job runs its payload carries `pid`: the wrapper shell's
+process ID, which is also the job's session ID (SID). From another job `pkill -s <pid>` stops every
+process of the job (it ends as `exited` with exit code 143; use `pkill -9 -s <pid>` if it will not
+stop) and `tail --pid=<pid> -f /dev/null` waits for it.
+`kill <pid>` alone is not enough: the shell acts on the signal only after its foreground command ends.
+`pid` is `null` until the shell has started (a job submitted with `wait: 0` usually returns first;
+the next response has it) and once the job has ended.
 
 **Per-command environment (SandboxHub#117).** `execute` and `execute/stream` accept
 `"env": {"NAME": "value", …}` (string to string; omitted or `null` = none; job contract, legacy
@@ -863,8 +871,8 @@ window. A job still open when its instance is stopped or removed gets
 this call), otherwise after `wait` seconds, capped by `work_area.jobs_wait_max` (default 60,
 `0` = uncapped; reported as `protocol.jobs_feed.wait_max_seconds`). A `since` ahead of the current
 cursor (the work area was deleted and recreated) returns immediately. Without `wait` the call
-returns at once, as before. `GET /v2/capabilities` reports `terminal_jobs: 2` for this contract
-generation.
+returns at once, as before. `GET /v2/capabilities` reports `terminal_jobs: 3` for this contract
+generation (`2` = the same without `pid`).
 
 All times are ISO-8601 UTC with `Z` on the host clock (containers share the host
 kernel's real-time clock). `ended_at` is an upper bound; `null` means still running.
