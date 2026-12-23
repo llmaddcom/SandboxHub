@@ -33,6 +33,7 @@ send-keys / capture-pane / kill-window -t <job_id>`` 与仍在跑的 job 交互�
 
 兼容：请求体不带 ``wait`` 字段 = 旧契约（阻塞至结束，timeout 默认 30s / 上限 300s，
 响应含 success/output/error/system）。带 ``wait`` = job 契约（timeout 无默认、无上限）。
+在跑的 job 响应带 ``pid``（SandboxHub#141）：包装 shell 的进程号，也是进程组号。
 两种形态的响应字段是同一超集，调用方按需取用。
 """
 
@@ -121,6 +122,10 @@ class JobResponse(BaseModel):
     job_id: str = Field(description="job 标识；也是其 tmux 窗口名（tmux ... -t <job_id>）")
     tmux_session: str = Field(default="", description="job 所在的 tmux session 名")
     status: str = Field(description="running | exited | killed")
+    pid: int | None = Field(
+        default=None,
+        description="在跑的 job 的包装 shell 进程号，也是进程组号（kill -- -<pid> 停掉整组）；还没起步或已结束为 null",
+    )
     exit_code: int | None = Field(default=None, description="命令退出码；未结束为 null")
     output: str = Field(default="", description="本次返回的输出片段（head/tail 截断）")
     cursor: int = Field(description="下次 /wait 的起始字节偏移（日志文件当前大小）")
@@ -217,6 +222,8 @@ def _job_payload(job: Job, start: int = 0) -> dict:
         "job_id": job.id,
         "tmux_session": job.session,
         "status": job.status,
+        # 结束后进程号可能已被系统分给别的进程，不再回报
+        "pid": None if job.finished else job.pid,
         "exit_code": job.exit_code,
         "output": output,
         "cursor": cursor,

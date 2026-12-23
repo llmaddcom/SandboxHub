@@ -204,3 +204,30 @@ def test_log_retention_sweeps_only_old_ended_jobs(client, monkeypatch):
     assert next(e for e in activity["jobs"] if e["job_id"] == old["job_id"])["exit_code"] == 0
     client.post("/api/terminal/kill", json={"job_id": live["job_id"], "signal": "KILL"})
     _wait(client, live["job_id"])
+
+
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash"])
+def test_running_job_reports_the_pid_that_stops_its_whole_group(client, monkeypatch, shell):
+    """pid 是包装 shell，也是进程组号（#141）：外层 shell 是 dash 时也一样。"""
+    monkeypatch.setenv("SHELL", shell)
+    job = _run(client, "sleep 30 & sleep 31; echo after", wait=0.3, background=True)
+    pid = job["pid"]
+    assert job["status"] == "running" and os.getpgid(pid) == pid
+    assert _wait(client, job["job_id"], 0)["pid"] == pid
+    # 别的命令按它停掉整组，前台与后台子进程都不留
+    assert _run(client, f"kill -- -{pid}")["exit_code"] == 0
+    done = _wait(client, job["job_id"])
+    assert (done["status"], done["exit_code"], done["kill_reason"]) == ("exited", 143, None)
+    assert "after" not in done["output"]
+    with pytest.raises(ProcessLookupError):
+        os.killpg(pid, 0)
+    # 结束后不再回报：进程号可能已分给别的进程
+    assert done["pid"] is None
+
+
+def test_pid_is_null_until_the_shell_has_started(client, monkeypatch):
+    monkeypatch.setattr(bash_mod.Job, "_read_int", lambda self, suffix: None)
+    job = client.post(
+        "/api/terminal/execute", json={"command": "sleep 0.2", "background": True}, headers=ORIGIN
+    ).json()
+    assert job["status"] == "running" and job["pid"] is None

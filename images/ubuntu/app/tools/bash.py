@@ -339,7 +339,7 @@ class Job:
 
     @property
     def pid(self) -> int | None:
-        """包装 shell 的 pid（job 起步后由包装脚本落盘；极早期可能还没有）。"""
+        """包装 shell 的 pid，也是 job 的进程组号（job 起步后由包装脚本落盘；极早期可能还没有）。"""
         return self._read_int(".pid")
 
     @property
@@ -581,8 +581,9 @@ class JobSession:
             st.notes.append(f"⚠️ 上次工作目录 {cwd} 已不存在，已回退到 {self._initial_cwd}")
             cwd = st.cwd = self._initial_cwd
 
+        # exec：不留外层 sh（dash 会另起子进程），包装 shell 的 pid 因此就是进程组号
         inner = (
-            f"env {JOB_ACTIVITY_ENV}={job_id} "
+            f"exec env {JOB_ACTIVITY_ENV}={job_id} "
             f"/bin/bash --noprofile --norc {shlex.quote(str(base.with_suffix('.run.sh')))} "
             f"{shlex.quote(str(base))}"
         )
