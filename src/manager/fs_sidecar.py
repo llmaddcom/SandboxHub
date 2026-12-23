@@ -325,7 +325,7 @@ class FsSidecar:
         finally:
             await self.exec(["sh", "-c", f"umount {point} 2>/dev/null; true"])
         if not visible:
-            return False, f"{self.root} 不是 shared 挂载传播，cr-fs 内的挂载在宿主不可见"
+            return False, "WORK_AREA_ROOT 所在文件系统不是 shared 挂载传播，cr-fs 内的挂载在宿主不可见"
         return True, "ok"
 
 

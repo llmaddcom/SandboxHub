@@ -242,9 +242,14 @@ async def _prepare_inputs(req: AcquireRequest) -> str:
     identity = hashlib.sha256(f"{req.user_id}/{req.role_id}".encode()).hexdigest()
     view = root / "v1-inputs" / identity
     cache = _inputs_cache(str(root))
-    await cache.materialize(view, req.user_id, specs)
+    result = await cache.materialize(view, req.user_id, specs)
+    skipped = {item["path"] for item in result["skipped"]}
     def write_index():
-        content = [{"path": spec.path, "size_bytes": spec.size, "sha256": spec.sha256} for spec in specs]
+        content = [
+            {"path": spec.path, "size_bytes": spec.size, "sha256": spec.sha256}
+            for spec in specs
+            if spec.path not in skipped
+        ]
         dest = view / "inputs" / "INDEX.json"
         temp = dest.with_suffix(".tmp")
         temp.write_text(json.dumps(content, ensure_ascii=False))

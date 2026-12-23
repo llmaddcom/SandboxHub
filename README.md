@@ -777,6 +777,29 @@ write into a read-only place as "在只读位置，不能写入（…要修改�
 holds for every directory in the `self` mount's `exclude`. The image's
 Codex managed config marks both `/workspace/work` and `/workspace` untrusted.
 
+**Skipped inputs (SandboxHub#133).** One unusable entry never fails the instance: it is left out
+of the view, everything else is projected, and it is reported in `effective.inputs.skipped` of the
+acquire response and of `GET /v2/sandboxes/{id}`, and in the top-level `skipped` of
+`PUT /v2/sandboxes/{id}/inputs`. The list describes the current view: an acquire that reuses the
+instance without `inputs` repeats it, the next manifest replaces it, `[]` = nothing skipped.
+
+```json
+"inputs": {"files": 12, "skipped": [
+  {"path": "docs/<too long>.txt", "reason": "segment_too_long", "message": "路径中有一段超过 255 字节"}]}
+```
+
+| `reason` | Meaning |
+| --- | --- |
+| `path_too_long` | More than `protocol.inputs.path_max_chars` characters, or beyond the host file system's path limit once projected |
+| `segment_too_long` | A path segment exceeds `protocol.inputs.segment_max_bytes` UTF-8 bytes |
+| `control_chars` | The path contains control characters |
+| `object_missing` / `content_mismatch` | The object does not exist / does not match the declared size or SHA-256 |
+
+`path` is exactly as sent; `message` is a Chinese explanation without host paths. Errors of the
+manifest itself still fail the request: `400 invalid_inputs` for an absolute path, `.` / `..`, a
+duplicate, a file used as a directory or a malformed hash, and `422 inputs_unavailable` (retryable)
+when object storage cannot be read.
+
 Independent role directories are prepared concurrently, with a shared limit of four
 mount operations. Concurrent requests for the same directory share one mount; if an
 acquire fails or is cancelled, references acquired by that operation are released.
@@ -786,7 +809,7 @@ acquire fails or is cancelled, references acquired by that operation are release
 | `GET /v2/capabilities?refresh=true` | Refresh isolation checks and return ready image types, per-type `procs` / `engines`, `shell_env`, `mount_targets`, `computer_policy` and `protocol` |
 | `POST /v2/work-areas/{id}/acquire` | Allocate/reuse an instance; optional inputs and context replace views; computer policy in `limits` / `jobs` / `quota`, echoed as `effective_limits` |
 | `GET /v2/sandboxes` | Registered instances with owner/work/session/turn metadata |
-| `PUT /v2/sandboxes/{id}/inputs` | Update live inputs in place; removed grants disappear immediately |
+| `PUT /v2/sandboxes/{id}/inputs` | Update live inputs in place; removed grants disappear immediately; returns `files`, `bytes`, `skipped` |
 | `PUT /v2/sandboxes/{id}/context` | Update generated instructions (`files`) and, on v2, the read-only `/workspace` files (`workspace_files`) |
 | `GET /v2/sandboxes/{id}/activity` | Known activity and running jobs (`running_jobs` includes running procs; `running_procs` separately, `null` for images without procs) |
 | `POST /v2/sandboxes/{id}/quiesce` | Stop all tenant processes, preserving mounts for archive reads |
@@ -895,8 +918,8 @@ MinIO credentials supplied by the environment. They do not restart existing Hubs
 ### Computer policy (SandboxHub#111)
 
 Product limits are the platform's: the backend sends them with every acquire, the Hub enforces
-them and echoes what is in effect. Everything defaults to `0` = unlimited, which is also what a
-backend that does not know these fields gets.
+them and echoes what is in effect. Everything defaults to `0`, which is also what a backend that
+does not know these fields gets: no job or quota limit, and resources at the host ceilings below.
 
 ```jsonc
 // POST /v2/work-areas/{id}/acquire (besides the existing fields)
@@ -907,7 +930,7 @@ backend that does not know these fields gets.
 // response
 "effective_limits": {
   "schema_version": 1,
-  "limits": {"memory_mb": 8192, "cpus": 0.0, "pids": 0, "shm_mb": 2048},
+  "limits": {"memory_mb": 8192, "cpus": 4.0, "pids": 8192, "shm_mb": 2048},
   "jobs":   {"max_lifetime_seconds": 0, "max_live": 0, "ledger_retention_seconds": 0, "log_retention_seconds": 0},
   "quota":  {"max_per_role": 0, "max_per_user": 0},
   "applied": "now",                       // or "next_instance"
@@ -917,7 +940,7 @@ backend that does not know these fields gets.
 
 | Field | Enforced by |
 | --- | --- |
-| `limits.memory_mb` / `cpus` / `pids` / `shm_mb` | Docker `mem_limit` / `nano_cpus` / `pids_limit` / `shm_size` when the instance is created |
+| `limits.memory_mb` / `cpus` / `pids` / `shm_mb` | Docker `mem_limit` / `nano_cpus` / `pids_limit` / `shm_size` when the instance is created. The memory limit covers swap too (`memswap_limit` is set to the same value), so an instance cannot use more than `memory_mb` |
 | `jobs.max_lifetime_seconds` | Container kills a terminal job past it, `kill_reason=max_lifetime` (procs are not capped) |
 | `jobs.max_live` | Live terminal jobs per instance; new jobs get `job_limit_reached` when full |
 | `jobs.ledger_retention_seconds` / `log_retention_seconds` | How long ended jobs stay in the job ledgers / their log files stay in the instance |
@@ -936,12 +959,20 @@ the ceiling, a ceiling of `0` takes the request, otherwise the smaller one wins 
 Finally, values beyond what the host actually has (Docker's `NCPU` and `MemTotal`, the kernel's
 `pid_max`; `/dev/shm` counts against memory) are cut down to it and explained in `reasons`
 (e.g. `cpus 64 超过宿主核数 32，已按宿主核数截断`) instead of failing the acquire, so one
-misconfigured value cannot lock every user out:
+misconfigured value cannot lock every user out. The resource ceilings are set by default, so one
+computer cannot take the whole host down when the platform sends nothing or `0`; createrole's own
+defaults (2 cores, 4 GiB, 4096 processes) stay below them. Changing a ceiling never touches a
+running instance: like any policy change it applies when an instance is created, and an idle
+instance whose resolved values differ is rebuilt at its next acquire. On a host whose memory does
+not exceed `ceiling_memory_mb`, lower the value, otherwise one instance may still use all of it:
 
 | Key | Default | Behavior |
 | --- | --- | --- |
 | `host.max_instances` | 0 | Live v2 instances on this host; when full acquire returns 409 `host_limit` (no holders) |
-| `host.ceiling_cpus` / `ceiling_memory_mb` / `ceiling_pids` / `ceiling_shm_mb` | 0 | Caps on the requested resources |
+| `host.ceiling_cpus` | 4 | Cores per instance (may be fractional) |
+| `host.ceiling_memory_mb` | 8192 | Memory per instance (MB) |
+| `host.ceiling_pids` | 8192 | Processes and threads per instance |
+| `host.ceiling_shm_mb` | 2048 | `/dev/shm` per instance (MB) |
 | `host.default_shm_mb` | 2048 | `/dev/shm` when the request has no `shm_mb` (Docker has no "unlimited"); must be > 0 |
 | `work_area.jobs_wait_max` | 60 | Cap of one `GET /v2/work-areas/{id}/jobs` long-poll in seconds (`0` = uncapped) |
 | `work_area.idle_backstop_ttl` | 86400 | Hub backstop for instances without API traffic; work areas remain |
@@ -959,11 +990,13 @@ declared in `src/protocol.py` (container-side values are checked against `images
   "view": {"default_chars": 16000, "min_chars": 256, "max_chars": 1000000},
   "context": {"max_files": 64, "max_file_bytes": 1048576},
   "workspace_files": {"max_file_bytes": 1048576},
-  "files": {"list_max": 5000, "checksums_max_paths": 128, "self_exclude_max": 16}}
+  "files": {"list_max": 5000, "checksums_max_paths": 128, "self_exclude_max": 16},
+  "inputs": {"path_max_chars": 1024, "segment_max_bytes": 255}}
 ```
 
 Waits are truncated by the container, so callers can ask for what they want; `view`, `context`,
 `workspace_files` and `files.checksums_max_paths` / `self_exclude_max` are rejected when exceeded.
+An input entry beyond `inputs.*` is skipped and reported (see *Skipped inputs*).
 For backends that predate `computer_policy`, `limits` in capabilities still lists the values in
 effect when nothing is sent (`max_per_role`, `max_per_user`, `job_max_lifetime`, `max_live_jobs`,
 `job_ledger_retention`, `job_log_retention`: all `0`), plus `jobs_wait_max` and `idle_backstop_ttl`.
