@@ -6,7 +6,7 @@ lifespan：
            → 启动恢复：清理已停止/孤儿容器，健康的遗留容器清理复位后收养回 pool
            → 预热 pool 到目标大小
            → 启动 pool 维护 + 沙盒对账两个后台任务
-  shutdown → 取消后台任务，清理全部 v1 容器，关闭所有 httpx 连接池
+  shutdown → 取消后台任务，清理全部 v1 容器
 
 v2（按工作区分配的执行实例，ADR 0025）：启动时准备 v2 网络 / 网关 / cr-fs / netguard 并收养
 遗留实例，后台跑首次隔离自检；关闭时 v2 实例、cr-fs、v2 网关一律保留（重启后从标签恢复）。
@@ -32,7 +32,6 @@ from .manager.warm_pool import WarmPool
 from .routers import proxy as proxy_router
 from .routers import sandboxes as sandboxes_router
 from .routers import v2 as v2_router
-from .proxy.forwarder import close_all_clients
 
 
 @asynccontextmanager
@@ -101,7 +100,6 @@ async def lifespan(app: FastAPI):
     )
 
     await container_manager.remove_gateway()
-    await close_all_clients()
     logger.info("SandboxHub 已关闭，所有容器已清理")
 
 

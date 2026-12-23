@@ -391,8 +391,7 @@ async def test_release_switches_isolated_container_back_before_pooling():
     manager.clean_and_reset = AsyncMock()
     pool = WarmPool(manager)  # type: ignore[arg-type]
     info = make_info(network=ISO, ip="10.9.0.1")
-    with patch("src.proxy.forwarder.close_client", new_callable=AsyncMock):
-        await pool.release(info)
+    await pool.release(info)
     assert manager.calls == [("c1", "allow")]
     assert info.network == NET
     manager.clean_and_reset.assert_awaited_once_with(info.container_ip)
@@ -426,7 +425,5 @@ async def test_reconcile_aligns_network_and_ip_with_docker(monkeypatch):
     manager.list_managed = AsyncMock(return_value=[actual])
     manager.remove_container = AsyncMock()
     pool = WarmPool(manager)
-    with patch("src.manager.reconciler.close_client", new_callable=AsyncMock) as close:
-        await SandboxReconciler(registry, pool, manager).reconcile_once()
+    await SandboxReconciler(registry, pool, manager).reconcile_once()
     assert record.container_info.network == ISO and record.container_info.container_ip == "10.9.0.1"
-    close.assert_awaited_once_with("10.0.0.1")

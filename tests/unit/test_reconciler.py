@@ -1,6 +1,6 @@
 """SandboxReconciler 单元测试：启动恢复、周期对账、即时体检驱逐。
 
-registry / warm_pool 用真实实现（纯内存），ContainerManager 与 close_client mock。
+registry / warm_pool 用真实实现（纯内存），ContainerManager mock。
 """
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -113,8 +113,7 @@ async def test_reconcile_forgets_and_removes_stopped_containers(parts):
         make_managed("c_alloc", status="exited"),
         make_managed("c_pool", status="dead"),
     ]
-    with patch("src.manager.reconciler.close_client", new_callable=AsyncMock):
-        await reconciler.reconcile_once()
+    await reconciler.reconcile_once()
     assert await registry.get(record.sandbox_id) is None  # 驱逐 → 下次 acquire 重建
     assert pool.container_ids() == set()
     removed = {c.args[0] for c in manager.remove_container.await_args_list}
@@ -128,8 +127,7 @@ async def test_reconcile_destroys_untracked_orphan_past_grace(parts):
         make_managed("c_orphan_old", age_seconds=3600),
         make_managed("c_orphan_new", age_seconds=10),  # 创建宽限内（可能在途）
     ]
-    with patch("src.manager.reconciler.close_client", new_callable=AsyncMock):
-        await reconciler.reconcile_once()
+    await reconciler.reconcile_once()
     removed = {c.args[0] for c in manager.remove_container.await_args_list}
     assert removed == {"c_orphan_old"}
 
@@ -143,8 +141,7 @@ async def test_reconcile_keeps_tracked_running_containers(parts):
         make_managed("c_alloc"),
         make_managed("c_pool", ip="172.17.0.6"),
     ]
-    with patch("src.manager.reconciler.close_client", new_callable=AsyncMock):
-        await reconciler.reconcile_once()
+    await reconciler.reconcile_once()
     manager.remove_container.assert_not_called()
     assert await registry.get(record.sandbox_id) is record
     assert pool.container_ids() == {"c_pool"}
@@ -155,8 +152,7 @@ async def test_reconcile_evicts_record_of_vanished_container(parts):
     registry, pool, reconciler, manager = parts
     record = await registry.register(make_info("c_gone"), user_id="u1", role_id="r1")
     manager.list_managed.return_value = []  # 容器被手动 docker rm，Docker 侧已无
-    with patch("src.manager.reconciler.close_client", new_callable=AsyncMock):
-        await reconciler.reconcile_once()
+    await reconciler.reconcile_once()
     assert await registry.get(record.sandbox_id) is None
     assert await registry.find_active("u1", "r1") is None
 
@@ -168,9 +164,7 @@ async def test_reconcile_releases_idle_sandbox(parts, monkeypatch):
     record = await registry.register(make_info("c_idle"), user_id="u1", role_id="r1")
     record.last_active_at = datetime.now(tz=timezone.utc) - timedelta(seconds=500)
     manager.list_managed.return_value = [make_managed("c_idle")]
-    with patch("src.proxy.forwarder.close_client", new_callable=AsyncMock), \
-         patch("src.manager.reconciler.close_client", new_callable=AsyncMock):
-        await reconciler.reconcile_once()
+    await reconciler.reconcile_once()
     # 驱逐并走 pool.release：非挂载容器清理复位后回池
     assert await registry.get(record.sandbox_id) is None
     manager.clean_and_reset.assert_awaited_once_with("172.17.0.5")
@@ -183,8 +177,7 @@ async def test_reconcile_keeps_active_sandbox_within_ttl(parts, monkeypatch):
     monkeypatch.setattr(settings, "SANDBOX_IDLE_TTL", 100)
     record = await registry.register(make_info("c_busy"), user_id="u1", role_id="r1")
     manager.list_managed.return_value = [make_managed("c_busy")]
-    with patch("src.manager.reconciler.close_client", new_callable=AsyncMock):
-        await reconciler.reconcile_once()
+    await reconciler.reconcile_once()
     assert await registry.get(record.sandbox_id) is record
 
 
@@ -195,8 +188,7 @@ async def test_reconcile_idle_ttl_disabled_by_zero(parts, monkeypatch):
     record = await registry.register(make_info("c_idle"), user_id="u1", role_id="r1")
     record.last_active_at = datetime.now(tz=timezone.utc) - timedelta(days=30)
     manager.list_managed.return_value = [make_managed("c_idle")]
-    with patch("src.manager.reconciler.close_client", new_callable=AsyncMock):
-        await reconciler.reconcile_once()
+    await reconciler.reconcile_once()
     assert await registry.get(record.sandbox_id) is record
 
 
@@ -270,8 +262,7 @@ async def test_reconcile_prunes_stale_released_records(parts):
     record = await registry.register(make_info("c_rel"), user_id="u1", role_id="r1")
     await registry.mark_released(record.sandbox_id)
     record.last_active_at = datetime.now(tz=timezone.utc) - timedelta(seconds=700)
-    with patch("src.manager.reconciler.close_client", new_callable=AsyncMock):
-        await reconciler.reconcile_once()
+    await reconciler.reconcile_once()
     assert await registry.get(record.sandbox_id) is None
 
 
@@ -293,11 +284,9 @@ async def test_evict_if_dead_destroys_unreachable_sandbox(parts):
     registry, pool, reconciler, manager = parts
     record = await registry.register(make_info("c_dead"), user_id="u1", role_id="r1")
     manager.is_healthy = AsyncMock(return_value=False)
-    with patch("src.manager.reconciler.close_client", new_callable=AsyncMock) as mock_close:
-        assert await reconciler.evict_if_dead(record.sandbox_id) is True
+    assert await reconciler.evict_if_dead(record.sandbox_id) is True
     assert await registry.get(record.sandbox_id) is None
     manager.remove_container.assert_awaited_once_with("c_dead")
-    mock_close.assert_awaited_once_with("172.17.0.5")
 
 
 @pytest.mark.asyncio

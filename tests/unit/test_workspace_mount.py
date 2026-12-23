@@ -188,8 +188,7 @@ async def test_release_mounted_unmounts_and_destroys_not_pool():
     mgr.clean_and_reset = AsyncMock()
     pool = WarmPool(mgr)
 
-    with patch("src.proxy.forwarder.close_client", new_callable=AsyncMock):
-        await pool.release(_mounted_container())
+    await pool.release(_mounted_container())
 
     mgr.unmount_workspace.assert_awaited_once_with("cid_mnt", "/workspace")
     mgr.remove_container.assert_awaited_once_with("cid_mnt")

@@ -427,6 +427,9 @@ async def test_forwarder_drops_caller_origin_header_and_injects_hub_one():
     sent = {}
 
     class FakeClient:
+        async def aclose(self):
+            pass
+
         async def request(self, method, url, content, headers, params):
             sent.update(headers)
             import httpx
