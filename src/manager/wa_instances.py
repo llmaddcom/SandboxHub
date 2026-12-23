@@ -585,7 +585,7 @@ class WorkAreaService:
                 raise WorkAreaError(
                     503,
                     "instance_start_failed",
-                    f"实例创建失败：{public_error(exc, settings.WORK_AREA_ROOT, self._fs.root)}",
+                    f"实例创建失败：{public_error(exc)}",
                 ) from exc
             self._record_limits(instance, spec, "now", reasons)
             return instance, False
@@ -652,8 +652,9 @@ class WorkAreaService:
             try:
                 await self._apply_network(existing, spec.network_mode)
             except Exception as exc:
+                logger.error(f"网络策略切换失败 | id={existing.sandbox_id} | err={exc}")
                 raise WorkAreaError(
-                    503, "network_switch_failed", f"网络策略切换失败：{exc}"
+                    503, "network_switch_failed", f"网络策略切换失败：{public_error(exc)}"
                 ) from exc
             await self._apply_views(
                 existing, spec.inputs, spec.context, spec.workspace_files

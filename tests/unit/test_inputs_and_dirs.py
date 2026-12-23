@@ -6,10 +6,13 @@ import json
 import os
 import time
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
+from minio.error import S3Error
 
-from src.manager.inputs_cache import InputsCache, InputsError
+from src.manager.inputs_cache import InputEntryError, InputsCache, InputsError
+from src.manager.paths import public_error
 from src.manager.work_areas import InstanceDirs
 from src.models import InputFileSpec
 from src.config import settings
@@ -38,7 +41,10 @@ class FakeMinio:
     def get_object(self, bucket: str, key: str):
         self.calls.append((bucket, key))
         if (bucket, key) not in self.objects:
-            raise RuntimeError(f"NoSuchKey {bucket}/{key}")
+            raise S3Error(
+                response=MagicMock(), code="NoSuchKey", message="Object does not exist",
+                resource=key, request_id="req", host_id="host",
+            )
         return _Response(self.objects[(bucket, key)])
 
 
@@ -135,28 +141,66 @@ async def test_unacceptable_entries_are_skipped_and_reported(cache_and_client):
     assert result["skipped"] == []
 
 
-async def test_host_path_limit_skips_only_that_entry(cache_and_client, monkeypatch):
-    """#133：字符数在上限内、加上宿主前缀后超出文件系统路径上限的条目同样只跳过自己。"""
+async def test_host_path_limit_skips_only_that_entry(cache_and_client):
+    """#133：字符数、段长都在上限内，加上宿主前缀后超出文件系统路径上限（PATH_MAX）的条目同样只跳过自己。"""
     cache, client, root = cache_and_client
-    long_path = "/".join(["深" * 80] * 12) + "/f.txt"  # 971 个字符、约 2900 字节
+    long_path = "/".join(["😀" * 63] * 16)  # 1023 个字符、4047 字节，每段 252 字节
     specs = [_spec("a.txt", b"A", key="ka"), _spec(long_path, b"B", key="kb")]
     client.objects[("b", "ka")], client.objects[("b", "kb")] = b"A", b"B"
     inst = root / "instances" / "sb_1"
-    real_link = os.link
-
-    def link(src, dst, *args, **kwargs):
-        if "深" in str(dst):
-            raise OSError(36, "File name too long", str(src), None, str(dst))
-        return real_link(src, dst, *args, **kwargs)
-
-    monkeypatch.setattr(os, "link", link)
+    assert len(os.fsencode(inst / "inputs" / long_path)) > 4096
     result = await cache.materialize(inst, "u1", specs)
     assert result["files"] == 1
-    assert result["skipped"] == [
-        {"path": long_path, "reason": "path_too_long", "message": result["skipped"][0]["message"]}
-    ]
+    assert [(item["path"], item["reason"]) for item in result["skipped"]] == [(long_path, "path_too_long")]
     assert str(root) not in json.dumps(result["skipped"], ensure_ascii=False)
     assert sorted(p.name for p in (inst / "inputs").iterdir()) == ["a.txt"]
+
+
+async def test_entry_without_usable_content_is_skipped(cache_and_client):
+    """#133：对象不存在、内容与清单不符重试也一样，只跳过该条目；内容不符的数据不进缓存。"""
+    cache, client, root = cache_and_client
+    good, tampered, missing = _spec("ok.txt", b"ok"), _spec("x.txt", b"expected"), _spec("y.txt", b"y")
+    client.objects[(good.bucket, good.key)] = b"ok"
+    client.objects[(tampered.bucket, tampered.key)] = b"tampered"
+    inst = root / "instances" / "sb_1"
+    result = await cache.materialize(inst, "u1", [tampered, missing, good])
+    assert result["files"] == 1
+    assert {item["path"]: item["reason"] for item in result["skipped"]} == {
+        "x.txt": "content_mismatch", "y.txt": "object_missing",
+    }
+    assert [p.name for p in (inst / "inputs").iterdir()] == ["ok.txt"]
+    assert not cache.blob_path("u1", tampered.sha256).exists()
+    assert not list(cache.blob_path("u1", tampered.sha256).parent.glob("*.part"))
+
+
+async def test_storage_failure_fails_the_manifest_without_host_path(cache_and_client, monkeypatch):
+    """对象存储不可达、缓存盘写不进去不是某个条目的问题：整份失败、可重试，错误不带宿主路径。"""
+    cache, client, root = cache_and_client
+    spec = _spec("x.txt", b"x")
+    for failure, text in (
+        (ConnectionError("connection refused"), "connection refused"),
+        (OSError(28, "No space left on device", str(cache.blob_path("u1", spec.sha256))), "No space left on device"),
+    ):
+        monkeypatch.setattr(client, "get_object", MagicMock(side_effect=failure))
+        with pytest.raises(InputsError, match="下载失败") as ei:
+            await cache.materialize(root / "instances" / "sb_1", "u1", [spec])
+        assert not isinstance(ei.value, InputEntryError)
+        assert text in str(ei.value) and str(root) not in str(ei.value)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("bind source /data/hub/instances/sb_1/inputs missing", "bind source <path> missing"),
+        ("invalid mount '/srv/a b':'/x'", "invalid mount '<path> b':'<path>'"),
+        ("mkdir /var/lib/docker/overlay2/ab: no space left", "mkdir <path> no space left"),
+        ("key=roles/r1 err：/data/x，请重试", "key=roles/r1 err：<path>，请重试"),
+        ("http+docker://localhost/v1.54/containers/create", "http+docker://localhost/v1.54/containers/create"),
+        ("minio:bucket/roles/r1 不存在", "minio:bucket/roles/r1 不存在"),
+    ],
+)
+def test_public_error_masks_absolute_paths_only(text, expected):
+    assert public_error(RuntimeError(text)) == expected
 
 
 def test_manifest_level_errors_still_raise():
@@ -187,20 +231,6 @@ async def test_materialize_replaces_changed_version(cache_and_client):
     await cache.materialize(inst, "u1", [s2])
     assert (view_dir / "f.txt").read_bytes() == v2
     assert os.stat(view_dir).st_ino == inode_before  # 目录不换 inode（实例 bind 指向它）
-
-
-async def test_hash_mismatch_and_download_errors_raise_inputs_error(cache_and_client):
-    cache, client, root = cache_and_client
-    spec = _spec("x.txt", b"expected")
-    client.objects[(spec.bucket, spec.key)] = b"tampered"
-    with pytest.raises(InputsError, match="校验失败"):
-        await cache.materialize(root / "instances" / "sb_1", "u1", [spec])
-    assert not cache.blob_path("u1", spec.sha256).exists()
-    assert not list(cache.blob_path("u1", spec.sha256).parent.glob("*.part"))
-
-    missing = _spec("y.txt", b"y", key="absent")
-    with pytest.raises(InputsError, match="下载失败"):
-        await cache.materialize(root / "instances" / "sb_1", "u1", [missing])
 
 
 async def test_blobs_are_per_user(cache_and_client):

@@ -7,6 +7,9 @@ from src import protocol
 
 _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _MOUNT_NAME_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+# 错误文本里的绝对路径。不只认 WORK_AREA_ROOT：Docker 的报错还会带它自己的数据目录。
+# 前面是 / 或 ASCII 字母数字的不算（URL、``bucket/key`` 这类相对路径）。
+_ABS_PATH_RE = re.compile(r"(?<![\w./-])/[\w.-][^\s'\"`,;，；。：）)\]]*", re.ASCII)
 
 
 def valid_id(value: str) -> bool:
@@ -46,12 +49,8 @@ def valid_prefix(prefix: str) -> bool:
     return True
 
 
-def public_error(exc: BaseException, *roots: object) -> str:
-    """给调用方看的错误文本：不带宿主绝对路径（系统错误只留 errno 与说明，``roots`` 前缀替换为占位）。"""
+def public_error(exc: BaseException) -> str:
+    """给调用方看的错误文本，不带宿主绝对路径；完整原文由调用处写进 Hub 日志。"""
     if isinstance(exc, OSError) and exc.errno is not None:
         return f"[Errno {exc.errno}] {exc.strerror}"
-    text = str(exc)
-    for root in roots:
-        if str(root).strip("/"):
-            text = text.replace(str(root).rstrip("/"), "<work-area-root>")
-    return text
+    return _ABS_PATH_RE.sub("<path>", str(exc))

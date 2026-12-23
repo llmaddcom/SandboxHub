@@ -777,6 +777,29 @@ write into a read-only place as "在只读位置，不能写入（…要修改�
 holds for every directory in the `self` mount's `exclude`. The image's
 Codex managed config marks both `/workspace/work` and `/workspace` untrusted.
 
+**Skipped inputs (SandboxHub#133).** One unusable entry never fails the instance: it is left out
+of the view, everything else is projected, and it is reported in `effective.inputs.skipped` of the
+acquire response and of `GET /v2/sandboxes/{id}`, and in the top-level `skipped` of
+`PUT /v2/sandboxes/{id}/inputs`. The list describes the current view: an acquire that reuses the
+instance without `inputs` repeats it, the next manifest replaces it, `[]` = nothing skipped.
+
+```json
+"inputs": {"files": 12, "skipped": [
+  {"path": "docs/<too long>.txt", "reason": "segment_too_long", "message": "路径中有一段超过 255 字节"}]}
+```
+
+| `reason` | Meaning |
+| --- | --- |
+| `path_too_long` | More than `protocol.inputs.path_max_chars` characters, or beyond the host file system's path limit once projected |
+| `segment_too_long` | A path segment exceeds `protocol.inputs.segment_max_bytes` UTF-8 bytes |
+| `control_chars` | The path contains control characters |
+| `object_missing` / `content_mismatch` | The object does not exist / does not match the declared size or SHA-256 |
+
+`path` is exactly as sent; `message` is a Chinese explanation without host paths. Errors of the
+manifest itself still fail the request: `400 invalid_inputs` for an absolute path, `.` / `..`, a
+duplicate, a file used as a directory or a malformed hash, and `422 inputs_unavailable` (retryable)
+when object storage cannot be read.
+
 Independent role directories are prepared concurrently, with a shared limit of four
 mount operations. Concurrent requests for the same directory share one mount; if an
 acquire fails or is cancelled, references acquired by that operation are released.
@@ -786,7 +809,7 @@ acquire fails or is cancelled, references acquired by that operation are release
 | `GET /v2/capabilities?refresh=true` | Refresh isolation checks and return ready image types, per-type `procs` / `engines`, `shell_env`, `mount_targets`, `computer_policy` and `protocol` |
 | `POST /v2/work-areas/{id}/acquire` | Allocate/reuse an instance; optional inputs and context replace views; computer policy in `limits` / `jobs` / `quota`, echoed as `effective_limits` |
 | `GET /v2/sandboxes` | Registered instances with owner/work/session/turn metadata |
-| `PUT /v2/sandboxes/{id}/inputs` | Update live inputs in place; removed grants disappear immediately |
+| `PUT /v2/sandboxes/{id}/inputs` | Update live inputs in place; removed grants disappear immediately; returns `files`, `bytes`, `skipped` |
 | `PUT /v2/sandboxes/{id}/context` | Update generated instructions (`files`) and, on v2, the read-only `/workspace` files (`workspace_files`) |
 | `GET /v2/sandboxes/{id}/activity` | Known activity and running jobs (`running_jobs` includes running procs; `running_procs` separately, `null` for images without procs) |
 | `POST /v2/sandboxes/{id}/quiesce` | Stop all tenant processes, preserving mounts for archive reads |
@@ -959,11 +982,13 @@ declared in `src/protocol.py` (container-side values are checked against `images
   "view": {"default_chars": 16000, "min_chars": 256, "max_chars": 1000000},
   "context": {"max_files": 64, "max_file_bytes": 1048576},
   "workspace_files": {"max_file_bytes": 1048576},
-  "files": {"list_max": 5000, "checksums_max_paths": 128, "self_exclude_max": 16}}
+  "files": {"list_max": 5000, "checksums_max_paths": 128, "self_exclude_max": 16},
+  "inputs": {"path_max_chars": 1024, "segment_max_bytes": 255}}
 ```
 
 Waits are truncated by the container, so callers can ask for what they want; `view`, `context`,
 `workspace_files` and `files.checksums_max_paths` / `self_exclude_max` are rejected when exceeded.
+An input entry beyond `inputs.*` is skipped and reported (see *Skipped inputs*).
 For backends that predate `computer_policy`, `limits` in capabilities still lists the values in
 effect when nothing is sent (`max_per_role`, `max_per_user`, `job_max_lifetime`, `max_live_jobs`,
 `job_ledger_retention`, `job_log_retention`: all `0`), plus `jobs_wait_max` and `idle_backstop_ttl`.

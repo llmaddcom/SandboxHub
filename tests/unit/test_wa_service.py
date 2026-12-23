@@ -291,6 +291,10 @@ async def test_unacceptable_inputs_do_not_fail_the_instance(env):
     assert report["files"] == 2
     assert [(item["path"], item["reason"]) for item in report["skipped"]] == [(deep, "path_too_long")]
 
+    # 后端清单不变时不再发 inputs：复用的回应照样报出被跳过的条目
+    again, reused = await service.acquire(_spec())
+    assert reused and service.effective_report(again)["inputs"] == report
+
     result = await service.update_inputs(instance.sandbox_id, [_input(minio, "a.txt", b"A")])
     assert result["skipped"] == [] and service.effective_report(instance)["inputs"] == {"files": 1, "skipped": []}
 

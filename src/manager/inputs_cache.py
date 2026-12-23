@@ -27,7 +27,7 @@ from loguru import logger
 
 from src import protocol
 from src.config import settings
-from src.manager.paths import require_id, split_relative
+from src.manager.paths import public_error, require_id
 from src.models import InputFileSpec
 
 _CHUNK = 1024 * 1024
@@ -39,6 +39,8 @@ _SKIP_MESSAGES = {
     "path_too_long": f"路径超过 {protocol.INPUTS_PATH_MAX_CHARS} 个字符或宿主文件系统的路径长度上限",
     "segment_too_long": f"路径中有一段超过 {protocol.INPUTS_SEGMENT_MAX_BYTES} 字节",
     "control_chars": "路径含控制字符",
+    "object_missing": "对象存储里没有这个文件的内容",
+    "content_mismatch": "对象存储里的内容与清单的大小或 sha256 不符",
 }
 
 
@@ -60,12 +62,19 @@ def _path_problem(path: str) -> Optional[str]:
         return "segment_too_long"
     if any(ord(ch) < 0x20 for ch in path):
         return "control_chars"
-    split_relative(path)
     return None
 
 
 class InputsError(RuntimeError):
-    pass
+    """整份清单这次投影不了（对象存储不可达等），可重试。"""
+
+
+class InputEntryError(InputsError):
+    """只有这一个条目取不到内容，重试也一样：``materialize`` 跳过它，不让整台实例创建失败。"""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 def _minio_client():
@@ -159,8 +168,9 @@ class InputsCache:
             response.release_conn()
         if hasher.hexdigest() != spec.sha256 or size != spec.size:
             tmp.unlink(missing_ok=True)
-            raise InputsError(
-                f"blob 校验失败 | key={spec.key} | 期望 {spec.sha256}/{spec.size} 实得 {hasher.hexdigest()}/{size}"
+            raise InputEntryError(
+                "content_mismatch",
+                f"blob 校验失败 | key={spec.key} | 期望 {spec.sha256}/{spec.size} 实得 {hasher.hexdigest()}/{size}",
             )
         os.chmod(tmp, 0o444)
         os.replace(tmp, dest)
@@ -177,7 +187,10 @@ class InputsCache:
                 except InputsError:
                     raise
                 except Exception as exc:
-                    raise InputsError(f"blob 下载失败 | key={spec.key} | err={exc}") from exc
+                    if getattr(exc, "code", None) == "NoSuchKey":
+                        raise InputEntryError("object_missing", f"blob 不存在 | key={spec.key}") from exc
+                    logger.error(f"inputs blob 下载失败 | key={spec.key} | err={exc}")
+                    raise InputsError(f"blob 下载失败 | key={spec.key} | err={public_error(exc)}") from exc
                 logger.info(f"inputs blob 已缓存 | user={user_id} | sha256={spec.sha256[:12]} | size={spec.size}")
         return path
 
@@ -201,16 +214,24 @@ class InputsCache:
     async def materialize(
         self, instance_dir: Path, user_id: str, files: Iterable[InputFileSpec]
     ) -> dict:
-        """把实例的 inputs 视图同步为 ``files``；先备齐 blob，再就地增删硬链接。"""
+        """把实例的 inputs 视图同步为 ``files``；先备齐 blob，再就地增删硬链接。
+
+        返回 ``{"files", "bytes", "skipped"}``；``skipped`` 是没进视图的条目（``path`` / ``reason`` / ``message``）。
+        """
         specs, skipped = partition_inputs(files)
-        blobs = {spec.path: await self.ensure_blob(user_id, spec) for spec in specs}
-        return await asyncio.to_thread(self._sync_view, instance_dir, specs, blobs, skipped)
+        blobs: dict[str, Path] = {}
+        for spec in specs:
+            try:
+                blobs[spec.path] = await self.ensure_blob(user_id, spec)
+            except InputEntryError as exc:
+                skipped.append(_skip(spec.path, exc.reason))
+        available = [spec for spec in specs if spec.path in blobs]
+        return await asyncio.to_thread(self._sync_view, instance_dir, available, blobs, skipped)
 
     def _sync_view(
-        self, instance_dir: Path, specs: list[InputFileSpec], blobs: dict[str, Path], skipped: Optional[list[dict]] = None
+        self, instance_dir: Path, specs: list[InputFileSpec], blobs: dict[str, Path], skipped: list[dict]
     ) -> dict:
-        """返回 ``{"files", "bytes", "skipped"}``；``skipped`` 是没进视图的条目（``path`` / ``reason`` / ``message``）。"""
-        skipped = list(skipped or [])
+        skipped = list(skipped)
         view = instance_dir / "inputs"
         view.mkdir(parents=True, exist_ok=True, mode=0o755)
         manifest_path = instance_dir / MANIFEST
@@ -260,6 +281,7 @@ class InputsCache:
         tmp_manifest = manifest_path.with_suffix(".json.tmp")
         tmp_manifest.write_text(json.dumps({s.path: s.sha256 for s in linked}, ensure_ascii=False))
         os.replace(tmp_manifest, manifest_path)
+        # 落盘：Hub 重启、inputs 不变的复用时，生效报告仍要报出被跳过的条目
         skipped_path = instance_dir / SKIPPED
         tmp_skipped = skipped_path.with_suffix(".json.tmp")
         tmp_skipped.write_text(json.dumps(skipped, ensure_ascii=False))
