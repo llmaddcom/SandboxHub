@@ -112,7 +112,7 @@ def test_default_shm_is_capped_silently():
 def test_docker_kwargs_only_set_given_limits():
     full = InstanceLimits(Resources(memory_mb=512, cpus=1.5, pids=256, shm_mb=64), JobLimits())
     assert full.docker_kwargs() == {
-        "shm_size": "64m", "mem_limit": "512m", "nano_cpus": 1_500_000_000, "pids_limit": 256,
+        "shm_size": "64m", "mem_limit": "512m", "memswap_limit": "512m", "nano_cpus": 1_500_000_000, "pids_limit": 256,
     }
     unlimited = InstanceLimits(Resources(shm_mb=2048), JobLimits())
     assert unlimited.docker_kwargs() == {"shm_size": "2048m"}
