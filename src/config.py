@@ -340,10 +340,10 @@ class Settings(BaseSettings):
     WORK_AREA_LIST_MAX_FILES: int = 5000
     WORK_AREA_USAGE_CACHE_SECONDS: int = 15
     HOST_MAX_INSTANCES: int = Field(default=0, ge=0)
-    HOST_CEILING_CPUS: float = Field(default=0.0, ge=0)
-    HOST_CEILING_MEMORY_MB: int = Field(default=0, ge=0)
-    HOST_CEILING_PIDS: int = Field(default=0, ge=0)
-    HOST_CEILING_SHM_MB: int = Field(default=0, ge=0)
+    HOST_CEILING_CPUS: float = Field(default=4.0, ge=0)
+    HOST_CEILING_MEMORY_MB: int = Field(default=8192, ge=0)
+    HOST_CEILING_PIDS: int = Field(default=8192, ge=0)
+    HOST_CEILING_SHM_MB: int = Field(default=2048, ge=0)
     HOST_DEFAULT_SHM_MB: int = Field(default=2048, gt=0)
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}

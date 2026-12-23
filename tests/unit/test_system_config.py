@@ -131,8 +131,8 @@ def test_dotenv_retired_keys_ignored(tmp_path, monkeypatch):
     assert any("已退役" in r and "WARM_POOL_UBUNTU" in r for r in records)
 
 
-def test_host_ceilings_default_uncapped(tmp_path, monkeypatch):
-    """宿主天花板默认不封顶（#111）：代码默认与仓内 system.yaml 都是 0，shm 默认 2048 MB。"""
+def test_host_ceilings_protect_the_host_by_default(tmp_path, monkeypatch):
+    """单实例资源默认封顶（createrole_com_api#1444）：代码默认与仓内 system.yaml 一致；实例总数不限。"""
     for k in RETIRED_ENV_KEYS:
         monkeypatch.delenv(k, raising=False)
     fallback = load_settings(system_yaml=tmp_path / "missing.yaml", env_file=None)
@@ -141,8 +141,19 @@ def test_host_ceilings_default_uncapped(tmp_path, monkeypatch):
         assert (
             s.HOST_MAX_INSTANCES, s.HOST_CEILING_CPUS, s.HOST_CEILING_MEMORY_MB,
             s.HOST_CEILING_PIDS, s.HOST_CEILING_SHM_MB,
-        ) == (0, 0, 0, 0, 0)
+        ) == (0, 4.0, 8192, 8192, 2048)
         assert s.HOST_DEFAULT_SHM_MB == 2048
+
+
+def test_host_ceilings_can_be_uncapped(tmp_path):
+    """写 0 仍是不封顶，不会被当成没配而取默认值。"""
+    path = tmp_path / "system.yaml"
+    path.write_text(
+        "host:\n  ceiling_cpus: 0\n  ceiling_memory_mb: 0\n  ceiling_pids: 0\n  ceiling_shm_mb: 0\n",
+        encoding="utf-8",
+    )
+    s = load_settings(system_yaml=path, env_file=None)
+    assert (s.HOST_CEILING_CPUS, s.HOST_CEILING_MEMORY_MB, s.HOST_CEILING_PIDS, s.HOST_CEILING_SHM_MB) == (0, 0, 0, 0)
 
 
 def test_product_limits_moved_to_platform():
@@ -177,7 +188,7 @@ def test_host_ceiling_bad_values_fall_back(tmp_path):
     )
     with _warnings() as records:
         s = load_settings(system_yaml=path, env_file=None)
-    assert s.HOST_CEILING_MEMORY_MB == 0 and s.HOST_CEILING_CPUS == 1.5 and s.HOST_DEFAULT_SHM_MB == 2048
+    assert s.HOST_CEILING_MEMORY_MB == 8192 and s.HOST_CEILING_CPUS == 1.5 and s.HOST_DEFAULT_SHM_MB == 2048
     joined = "\n".join(records)
     assert "host.ceiling_memory_mb" in joined and "host.default_shm_mb" in joined
 

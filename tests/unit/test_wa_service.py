@@ -99,7 +99,7 @@ def _ok_caps() -> Capabilities:
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "WORK_AREA_ENABLED", True)
     monkeypatch.setattr(settings, "ORPHAN_GRACE_SECONDS", 60)
-    # 宿主天花板全不封顶，shm 默认 2048（与仓内 system.yaml 一致）
+    # 宿主天花板全不封顶，只看请求值；默认天花板的行为由专门的用例设置
     for name in ("HOST_MAX_INSTANCES", "HOST_CEILING_CPUS", "HOST_CEILING_MEMORY_MB", "HOST_CEILING_PIDS", "HOST_CEILING_SHM_MB"):
         monkeypatch.setattr(settings, name, 0)
     monkeypatch.setattr(settings, "HOST_DEFAULT_SHM_MB", 2048)
@@ -1032,6 +1032,29 @@ async def test_host_ceiling_truncates_and_explains(env, monkeypatch):
     other, _ = await service.acquire(_spec(wa="wa2"))
     assert other.effective_limits["limits"] == {"memory_mb": 256, "cpus": 1.0, "pids": 1000, "shm_mb": 32}
     assert other.effective_limits["reasons"] == []
+
+
+async def test_new_ceilings_leave_existing_instances_alone(env, monkeypatch):
+    """Hub 升级后有了默认天花板：以前不封顶的实例照常收养，忙时原样保留，空闲后再申请才重建成封顶的。"""
+    service, manager, sidecar, _ = env
+    manager.list_managed.return_value = [_managed("sb_a", "wa1", mounts=())]
+    (sidecar.root / "instances" / "sb_a").mkdir(parents=True)
+    for name, value in (("CPUS", 4.0), ("MEMORY_MB", 8192), ("PIDS", 8192), ("SHM_MB", 2048)):
+        monkeypatch.setattr(settings, f"HOST_CEILING_{name}", value)
+    await service.startup()
+    assert service.registry.get("sb_a").limits == UNSENT
+    manager.remove_container.assert_not_awaited()
+
+    service.activity.return_value = BUSY
+    kept, reused = await service.acquire(_spec())
+    assert reused and kept.sandbox_id == "sb_a" and kept.effective_limits["applied"] == "next_instance"
+    assert kept.effective_limits["limits"] == {"memory_mb": 0, "cpus": 0.0, "pids": 0, "shm_mb": 2048}
+    manager.remove_container.assert_not_awaited()
+
+    service.activity.return_value = {"known": True, "idle": True}
+    fresh, reused = await service.acquire(_spec())
+    assert not reused and fresh.effective_limits["applied"] == "now" and fresh.effective_limits["reasons"] == []
+    assert fresh.effective_limits["limits"] == {"memory_mb": 8192, "cpus": 4.0, "pids": 8192, "shm_mb": 2048}
 
 
 async def test_policy_beyond_host_capacity_still_creates(env):

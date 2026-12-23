@@ -117,7 +117,7 @@ class AcquireSpec:
     context: Optional[dict[str, str]] = None
     env: Optional[dict[str, str]] = None
     network_mode: NetworkMode = "allow"
-    # 电脑策略（资源、任务、配额）：不认识这项能力的调用方不发，即全 0 = 不限（加宿主天花板兜底）
+    # 电脑策略（资源、任务、配额）：不认识这项能力的调用方不发，即全 0（资源由宿主天花板兜底）
     limits: ComputerLimits = field(default_factory=ComputerLimits)
     layout_version: int = LAYOUT_VERSION
     # 布局 v2：/workspace 根的只读平台文件（AGENTS.md）；None = 不变
