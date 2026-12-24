@@ -101,6 +101,21 @@ async def test_acquire_maps_request_to_spec(client, service, with_key):
     assert spec.limits == ComputerLimits(resources=Resources(memory_mb=2048, cpus=1.5, pids=512))
 
 
+async def test_input_modified_at_is_optional_and_never_rejected(client, service, with_key):
+    """#70：inputs 条目的 modified_at 原样进 spec；没带为 None，类型不对也不拒整份清单。"""
+    entry = {"path": "a.txt", "bucket": "b", "key": "k", "sha256": "a" * 64, "size": 1}
+    times = ["2026-12-24T03:15:00Z", 123, None]
+    inputs = [{**entry, "path": f"{i}.txt", "modified_at": t} for i, t in enumerate(times)] + [entry]
+    service.update_inputs = AsyncMock(return_value={"files": 4, "bytes": 4, "skipped": []})
+    async with client:
+        a = await client.post("/v2/work-areas/wa1/acquire", headers=HEADERS,
+                              json={"user_id": "u1", "role_id": "r1", "inputs": inputs})
+        p = await client.put("/v2/sandboxes/sb_1/inputs", headers=HEADERS, json={"files": inputs})
+    assert a.status_code == 200 and p.status_code == 200, (a.text, p.text)
+    assert [f.modified_at for f in service.acquire.await_args.args[0].inputs] == [*times, None]
+    assert [f.modified_at for f in service.update_inputs.await_args.args[1]] == [*times, None]
+
+
 async def test_acquire_without_inputs_means_unchanged(client, service, with_key):
     async with client:
         await client.post("/v2/work-areas/wa1/acquire", json={"user_id": "u1", "role_id": "r1"}, headers=HEADERS)

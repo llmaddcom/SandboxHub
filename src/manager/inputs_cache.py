@@ -8,6 +8,9 @@ inputs 视图：用户 blob 本地缓存 + 每实例硬链接目录（ADR 0025�
 
 硬链接要求 Hub 进程拥有 blob（``fs.protected_hardlinks``），所以下载由 Hub 自己完成，
 不经 cr-fs。缓存超过上限时按最近使用时间淘汰未被任何视图引用（``st_nlink == 1``）的 blob。
+
+视图里的文件就是 blob 本身，所以最近使用时间只记在 atime，mtime 留给用户看：清单带
+``modified_at`` 就设成它，没带则不动（#70）。内容相同的多个路径是同一个 blob，共用一个时间。
 """
 from __future__ import annotations
 
@@ -20,6 +23,7 @@ import shutil
 import time
 import uuid
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
@@ -75,6 +79,14 @@ class InputEntryError(InputsError):
     def __init__(self, reason: str, message: str) -> None:
         super().__init__(message)
         self.reason = reason
+
+
+def _mtime_ns(modified_at: str) -> int:
+    """UTC ISO 8601 → 纳秒时间戳；没写时区按 UTC。认不出抛 ValueError / TypeError / OverflowError。"""
+    moment = datetime.fromisoformat(modified_at)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return round(moment.timestamp() * 1_000_000) * 1000
 
 
 def _minio_client():
@@ -195,10 +207,10 @@ class InputsCache:
         return path
 
     @staticmethod
-    def _touch(path: Path) -> None:
-        """刷新最近使用时间，避免刚确认可用的 blob 在建链接前被淘汰。"""
+    def _touch(path: Path, mtime_ns: Optional[int] = None) -> None:
+        """刷新最近使用时间（atime），避免刚确认可用的 blob 在建链接前被淘汰；``mtime_ns`` 不给就保留原修改时间。"""
         try:
-            os.utime(path)
+            os.utime(path, ns=(time.time_ns(), path.stat().st_mtime_ns if mtime_ns is None else mtime_ns))
         except OSError:
             pass
 
@@ -250,6 +262,7 @@ class InputsCache:
         self._prune_empty_dirs(view)
 
         linked: list[InputFileSpec] = []
+        bad_times: list = []
         for spec in specs:
             target = view / spec.path
             blob = blobs[spec.path]
@@ -263,7 +276,6 @@ class InputsCache:
                     except FileNotFoundError as exc:
                         raise InputsError(f"blob 已被淘汰，请重试 | path={spec.path}") from exc
                     os.replace(tmp, target)
-                    self._touch(blob)
             except OSError as exc:
                 if exc.errno != errno.ENAMETOOLONG:
                     raise
@@ -275,6 +287,18 @@ class InputsCache:
                 skipped.append(_skip(spec.path, "path_too_long"))
                 continue
             linked.append(spec)
+            mtime_ns = None
+            if spec.modified_at is not None:
+                try:
+                    mtime_ns = _mtime_ns(spec.modified_at)
+                except (ValueError, TypeError, OverflowError):
+                    bad_times.append(spec.modified_at)
+            self._touch(blob, mtime_ns)
+        if bad_times:
+            logger.warning(
+                f"inputs modified_at 认不出，已忽略 | instance={instance_dir.name} | count={len(bad_times)} "
+                f"| 例={str(bad_times[0])[:40]!r}"
+            )
         if len(linked) != len(specs):
             self._prune_empty_dirs(view)
 
@@ -315,7 +339,7 @@ class InputsCache:
                 except FileNotFoundError:
                     continue
                 total += st.st_size
-                blobs.append((st.st_mtime, st.st_size, blob, st.st_nlink))
+                blobs.append((st.st_atime, st.st_size, blob, st.st_nlink))
         removed = 0
         for _, size, blob, nlink in sorted(blobs):
             if total <= max_bytes:

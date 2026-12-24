@@ -9,7 +9,7 @@ ManagedContainer：Docker 侧受管容器的对账视图（由 ContainerManager.
 import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from src.computer_policy import InstanceLimits
 from src.protocol import SELF_EXCLUDE_MAX
@@ -239,6 +239,8 @@ class InputFileSpec:
     key: str
     sha256: str
     size: int
+    # 文件在平台上的修改时间（UTC ISO 8601 字符串）；None 或认不出 = 不改文件现有的时间
+    modified_at: Any = None
 
 
 @dataclass

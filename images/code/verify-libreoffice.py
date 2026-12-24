@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""构建期验证 headless LibreOffice（images/code/Dockerfile 5e 段调用，失败即构建失败，SandboxHub#101）。
+"""构建期验证 headless LibreOffice 与 OCR（images/code/Dockerfile 5e 段调用，失败即构建失败，SandboxHub#101 #27）。
 
 数字人用 openpyxl 写的公式只有字符串、没有计算结果，读回核对看不出公式错。这里真实走一遍
 agent 的用法：openpyxl 写公式 → `soffice --headless --convert-to xlsx` 重算 → openpyxl
-data_only=True 读出数值；缓存过期的表也必须重算（见 libreoffice-recalc.xcd）；xlsx / docx 转 PDF。
+data_only=True 读出数值；缓存过期的表也必须重算（见 libreoffice-recalc.xcd）；xlsx / docx / pptx 转 PDF，
+再把 pptx 出的 PDF 转成图片，用 tesseract 认出里面的中文。
 """
 import shutil
 import subprocess
@@ -14,8 +15,9 @@ from pathlib import Path
 
 import docx
 import openpyxl
+import pptx
 
-for c in ("soffice", "libreoffice"):
+for c in ("soffice", "libreoffice", "tesseract", "pdftoppm"):
     if shutil.which(c) is None:
         sys.exit(f"缺系统命令: {c}")
 
@@ -65,7 +67,16 @@ assert soffice("pdf", tmp / "t.xlsx", tmp / "pdf").read_bytes().startswith(b"%PD
 d = docx.Document(); d.add_paragraph("沙盒 LibreOffice 验证"); d.save(tmp / "d.docx")
 assert soffice("pdf", tmp / "d.docx", tmp / "pdf").read_bytes().startswith(b"%PDF")
 
+# 4. pptx 转 PDF，再走一遍扫描件的读法：PDF 出图 → tesseract 认中英文
+p = pptx.Presentation(); slide = p.slides.add_slide(p.slide_layouts[5])
+slide.shapes.title.text = "季度销售报告 Sandbox"; p.save(tmp / "p.pptx")
+subprocess.run(["pdftoppm", "-r", "100", "-png", "-singlefile", str(soffice("pdf", tmp / "p.pptx", tmp / "pdf")),
+                str(tmp / "p")], check=True)
+text = subprocess.run(["tesseract", str(tmp / "p.png"), "-", "-l", "chi_sim+eng"],
+                      check=True, capture_output=True, text=True, timeout=120).stdout
+assert "季度销售报告" in text.replace(" ", "") and "Sandbox" in text, f"tesseract 识别结果不对: {text!r}"
+
 shutil.rmtree(tmp, ignore_errors=True)
 # 验证跑过的 soffice 会在 HOME 下留用户配置，不带进镜像
 shutil.rmtree(Path.home() / ".config" / "libreoffice", ignore_errors=True)
-print("libreoffice ok:", subprocess.run(["soffice", "--version"], capture_output=True, text=True).stdout.strip())
+print("libreoffice / tesseract ok:", subprocess.run(["soffice", "--version"], capture_output=True, text=True).stdout.strip())
