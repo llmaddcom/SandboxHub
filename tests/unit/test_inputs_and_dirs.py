@@ -296,6 +296,22 @@ async def test_modified_at_becomes_file_time(cache_and_client):
     assert (inst / "inputs/old.txt").stat().st_mtime == datetime.fromisoformat("2026-12-25T00:00:00+00:00").timestamp()
 
 
+@pytest.mark.parametrize(
+    ("modified_at", "mtime_ns"),
+    [
+        ("2026-12-23T14:49:32.500000Z", 1_798_037_372_500_000_000),
+        ("2026-12-23T14:49:32Z", 1_798_037_372_000_000_000),
+    ],
+)
+async def test_modified_at_with_and_without_microseconds(cache_and_client, modified_at, mtime_ns):
+    """#70：平台传来的时间以 Z 结尾，可能带微秒，两种都精确落到文件上。"""
+    cache, client, root = cache_and_client
+    spec = replace(_spec("a.txt", b"alpha"), modified_at=modified_at)
+    client.objects[(spec.bucket, spec.key)] = b"alpha"
+    await cache.materialize(root / "instances" / "sb_1", "u1", [spec])
+    assert (root / "instances/sb_1/inputs/a.txt").stat().st_mtime_ns == mtime_ns
+
+
 async def test_unreadable_modified_at_is_ignored(cache_and_client):
     """#70：时间格式不对只忽略时间，文件照常投影、修改时间不动，整份清单不失败。"""
     cache, client, root = cache_and_client
