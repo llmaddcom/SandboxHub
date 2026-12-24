@@ -169,6 +169,82 @@ async def test_job_runs_in_tmux_window_named_by_job_id():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("others", [False, True])
+async def test_session_vanishing_before_new_window_still_runs_command(monkeypatch, others):
+    """#150：开窗口前一刻 session 随最后一个窗口消失（server 上还有没有别的 session 都一样），命令照常执行。"""
+    s = JobSession()
+    if others:
+        await s.start_job("sleep 30", session="other")
+    first = await s.start_job("exit 0")
+    await s.wait(first, 5)
+    await s.start_job("sleep 30")
+    real = s.tmux.run
+
+    async def run(*args):
+        if args[0] == "new-window":
+            monkeypatch.setattr(s.tmux, "run", real)
+            _tmux("kill-session", "-t", "=default")
+        return await real(*args)
+
+    monkeypatch.setattr(s.tmux, "run", run)
+    job = await s.start_job("echo ran; exit 3")
+    await s.wait(job, 5)
+    assert (job.status, job.exit_code, job.read(0)[0]) == ("exited", 3, "ran\n")
+
+
+@pytest.mark.asyncio
+async def test_concurrent_short_commands_all_run(tmp_path):
+    """#150：两个调用方同时提交极短命令（都可能去新建 session），每条都执行、都拿到自己的退出码。"""
+    a, b = JobSession(cwd=str(tmp_path)), JobSession(cwd=str(tmp_path))
+    for i in range(10):
+        jobs = await asyncio.gather(a.start_job(f"echo a{i} >> ran; exit 3"), b.start_job(f"echo b{i} >> ran; exit 4"))
+        await asyncio.gather(a.wait(jobs[0], 5), b.wait(jobs[1], 5))
+        assert [(j.status, j.exit_code) for j in jobs] == [("exited", 3), ("exited", 4)]
+    assert len((tmp_path / "ran").read_text().split()) == 20
+    assert _tmux("show-options", "-gw", "remain-on-exit") == "remain-on-exit on\n"
+    assert _tmux("show-options", "-g", "history-limit") == "history-limit 50000\n"
+
+
+@pytest.mark.asyncio
+async def test_other_tmux_errors_are_reported(monkeypatch):
+    """#150：不是 session 消失引起的失败照样报出来。"""
+    s = JobSession()
+    await s.start_job("sleep 30")
+    real = s.tmux.run
+
+    async def run(*args):
+        if args[0] == "new-window":
+            raise ToolError("tmux new-window 失败: create window failed: fork failed")
+        return await real(*args)
+
+    monkeypatch.setattr(s.tmux, "run", run)
+    with pytest.raises(ToolError, match="fork failed"):
+        await s.start_job("echo never")
+
+
+@pytest.mark.asyncio
+async def test_window_opened_during_pane_query_is_not_settled_as_closed(monkeypatch):
+    """#150：监督循环查窗口的途中开的窗口不在那次结果里，不能报成 window_closed。"""
+    s = JobSession()
+    await s.start_job("sleep 30")
+    real, queried, release = s.tmux.list_panes, asyncio.Event(), asyncio.Event()
+
+    async def stale(*, strict=False):
+        panes = await real(strict=strict)
+        if asyncio.current_task() is s._supervisor and not queried.is_set():
+            queried.set()
+            await release.wait()
+        return panes
+
+    monkeypatch.setattr(s.tmux, "list_panes", stale)
+    await asyncio.wait_for(queried.wait(), 5)
+    job = await s.start_job("sleep 0.3; exit 3")
+    release.set()
+    await s.wait(job, 5)
+    assert (job.status, job.exit_code, job.kill_reason) == ("exited", 3, None)
+
+
+@pytest.mark.asyncio
 async def test_interactive_input_via_tmux_send_keys():
     """交互式：命令等 stdin 时用 tmux send-keys 喂输入。"""
     tool = BashTool()

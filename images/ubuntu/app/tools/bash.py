@@ -641,21 +641,30 @@ class JobSession:
             raise ToolError(f"无法交付本条命令的环境变量，命令未执行：{exc.strerror or exc}") from exc
 
     async def _open_window(self, session: str, name: str, cwd: str, command: str) -> str:
-        """session 存在则 new-window，否则 new-session（顺带套 server 选项）；返回 pane_id。"""
-        if await self.tmux.ok("has-session", "-t", f"={session}"):
-            out = await self.tmux.run(
-                "new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"={session}:",
-                "-n", name, "-c", cwd, command,
-            )
-        else:
-            out = await self.tmux.run(
-                "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", session,
+        """在 session 里开窗口，session 不在就新建；返回 pane_id。
+
+        不先查 session 在不在：监督循环清掉最后一个窗口时 session 随之消失，查完再开会扑空（#150）。
+        """
+        new_window = ("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"={session}:",
+                      "-n", name, "-c", cwd, command)
+        try:
+            return (await self.tmux.run(*new_window)).strip()
+        except ToolError:
+            pass
+        try:
+            # 选项与建会话在同一次调用里、排在前面：第一条命令再短，结束时 remain-on-exit 也已生效
+            return (await self.tmux.run(
+                "start-server", ";", "set-option", "-g", "remain-on-exit", "on",
+                ";", "set-option", "-g", "history-limit", "50000",
+                ";", "set-option", "-g", "exit-empty", "off", ";", "set-option", "-g", "status", "off",
+                ";", "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", session,
                 "-x", str(PANE_COLUMNS), "-y", str(PANE_LINES), "-n", name, "-c", cwd, command,
-            )
-            for opt, val in (("remain-on-exit", "on"), ("history-limit", "50000"),
-                             ("exit-empty", "off"), ("status", "off")):
-                await self.tmux.ok("set-option", "-g", opt, val)
-        return out.strip()
+            )).strip()
+        except ToolError as exc:
+            if "duplicate session" not in exc.message:
+                raise
+        # session 在：要么刚被别人建好，要么第一次失败另有原因，再开一次由它如实报错
+        return (await self.tmux.run(*new_window)).strip()
 
     async def _reap_windows(self) -> None:
         """先清已结算的退出窗口，再查容量；容量满时拒绝新任务，不强杀旧任务。"""
@@ -684,6 +693,7 @@ class JobSession:
         """单循环轮询全部 running job：pane 死亡即结算；timeout 到期即终止。"""
         while self.running:
             await asyncio.sleep(POLL_INTERVAL)
+            running = self.running   # 先取任务再查窗口：查询途中才开的窗口不在结果里，不能当成已消失（#150）
             try:
                 panes = {p["pane_id"]: p for p in await self.tmux.list_panes(strict=True)}
             except ToolError:
@@ -691,7 +701,7 @@ class JobSession:
                 await asyncio.sleep(1.0)
                 continue
             now = time.time()
-            for job in self.running:
+            for job in running:
                 pane = panes.get(job.pane_id)
                 if pane is None:
                     # 窗口没了（模型 tmux kill-window / 被淘汰 / server 退出）
