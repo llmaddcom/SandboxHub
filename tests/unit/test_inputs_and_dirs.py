@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import time
+from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -257,6 +259,85 @@ async def test_evict_keeps_linked_blobs(cache_and_client):
     assert removed == 1
     assert cache.blob_path("u1", s_linked.sha256).exists()
     assert not cache.blob_path("u1", s_loose.sha256).exists()
+
+
+async def test_repeated_sync_keeps_modified_time(cache_and_client):
+    """#70：同步和缓存命中只记访问时间，用户看到的修改时间不变（文件是 blob 的硬链接）。"""
+    cache, client, root = cache_and_client
+    spec = _spec("a.txt", b"alpha")
+    client.objects[(spec.bucket, spec.key)] = b"alpha"
+    await cache.materialize(root / "instances" / "sb_1", "u1", [spec])
+    seen = root / "instances" / "sb_1" / "inputs" / "a.txt"
+    os.utime(seen, (1_000, 1_700_000_000))
+    for name in ("sb_1", "sb_1", "sb_2"):
+        await cache.materialize(root / "instances" / name, "u1", [spec])
+    assert seen.stat().st_mtime == 1_700_000_000
+    assert time.time() - seen.stat().st_atime < 60
+
+
+async def test_modified_at_becomes_file_time(cache_and_client):
+    """#70：带 modified_at 就设成文件的修改时间，``ls -t`` 与平台顺序一致；反复同步不变，平台改了时间就跟着改。"""
+    cache, client, root = cache_and_client
+    old, new = _spec("old.txt", b"old"), _spec("new.txt", b"new!")
+    client.objects[("b", old.key)], client.objects[("b", new.key)] = b"old", b"new!"
+    specs = [  # 新文件先建链接：顺序只能来自 modified_at
+        replace(new, modified_at="2026-12-24T03:15:00.250000Z"),
+        replace(old, modified_at="2026-12-01T00:00:00"),  # 没写时区按 UTC
+    ]
+    inst = root / "instances" / "sb_1"
+    for _ in range(3):
+        await cache.materialize(inst, "u1", specs)
+        times = {p.name: p.stat().st_mtime for p in (inst / "inputs").iterdir()}
+        assert times == {
+            "new.txt": datetime.fromisoformat("2026-12-24T03:15:00.250000+00:00").timestamp(),
+            "old.txt": datetime.fromisoformat("2026-12-01T00:00:00+00:00").timestamp(),
+        }
+    await cache.materialize(inst, "u1", [replace(old, modified_at="2026-12-25T00:00:00+00:00")])
+    assert (inst / "inputs/old.txt").stat().st_mtime == datetime.fromisoformat("2026-12-25T00:00:00+00:00").timestamp()
+
+
+@pytest.mark.parametrize(
+    ("modified_at", "mtime_ns"),
+    [
+        ("2026-12-23T14:49:32.500000Z", 1_798_037_372_500_000_000),
+        ("2026-12-23T14:49:32Z", 1_798_037_372_000_000_000),
+    ],
+)
+async def test_modified_at_with_and_without_microseconds(cache_and_client, modified_at, mtime_ns):
+    """#70：平台传来的时间以 Z 结尾，可能带微秒，两种都精确落到文件上。"""
+    cache, client, root = cache_and_client
+    spec = replace(_spec("a.txt", b"alpha"), modified_at=modified_at)
+    client.objects[(spec.bucket, spec.key)] = b"alpha"
+    await cache.materialize(root / "instances" / "sb_1", "u1", [spec])
+    assert (root / "instances/sb_1/inputs/a.txt").stat().st_mtime_ns == mtime_ns
+
+
+async def test_unreadable_modified_at_is_ignored(cache_and_client):
+    """#70：时间格式不对只忽略时间，文件照常投影、修改时间不动，整份清单不失败。"""
+    cache, client, root = cache_and_client
+    spec = _spec("a.txt", b"alpha")
+    client.objects[(spec.bucket, spec.key)] = b"alpha"
+    inst = root / "instances" / "sb_1"
+    await cache.materialize(inst, "u1", [replace(spec, modified_at="2026-12-01T00:00:00Z")])
+    before = (inst / "inputs/a.txt").stat().st_mtime
+    for bad in ("昨天", "", 1766546100, {"at": "x"}):
+        result = await cache.materialize(inst, "u1", [replace(spec, modified_at=bad)])
+        assert result == {"files": 1, "bytes": 5, "skipped": []}
+        assert (inst / "inputs/a.txt").stat().st_mtime == before
+
+
+async def test_evict_orders_by_last_use_not_modified_time(cache_and_client):
+    """#70：淘汰看最近使用（atime）；修改时间再旧，刚用过的也后淘汰。"""
+    cache, client, root = cache_and_client
+    used, idle = _spec("used", b"u" * 100), _spec("idle", b"i" * 100)
+    client.objects[("b", used.key)], client.objects[("b", idle.key)] = b"u" * 100, b"i" * 100
+    for spec in (used, idle):
+        await cache.ensure_blob("u1", spec)
+    os.utime(cache.blob_path("u1", used.sha256), (1_000, 1_000))
+    os.utime(cache.blob_path("u1", idle.sha256), (2_000, 2_000))
+    await cache.ensure_blob("u1", used)  # 命中缓存
+    assert await cache.evict(max_bytes=100) == 1
+    assert cache.blob_path("u1", used.sha256).exists() and not cache.blob_path("u1", idle.sha256).exists()
 
 
 # ── context ─────────────────────────────────────────────────────────────────

@@ -808,6 +808,12 @@ manifest itself still fail the request: `400 invalid_inputs` for an absolute pat
 duplicate, a file used as a directory or a malformed hash, and `422 inputs_unavailable` (retryable)
 when object storage cannot be read.
 
+**File times (SandboxHub#70).** Each input entry may carry `modified_at`, a UTC ISO 8601 string such as
+`2026-12-24T03:15:00Z`. The projected file gets it as its modification time, so `ls -lt` and
+`find -newer` order files as the platform does. Omitted = the file's current time is left alone; a value
+that cannot be parsed is ignored and logged. Entries of one user with identical content are one file on
+the host and share a single time.
+
 Independent role directories are prepared concurrently, with a shared limit of four
 mount operations. Concurrent requests for the same directory share one mount; if an
 acquire fails or is cancelled, references acquired by that operation are released.
