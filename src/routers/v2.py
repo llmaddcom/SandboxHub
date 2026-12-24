@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
@@ -119,6 +119,8 @@ class InputFileModel(BaseModel):
     key: str
     sha256: str
     size: int = Field(ge=0)
+    # 不限类型：格式不对只忽略这个时间并记日志，不让整份清单被拒（#70）
+    modified_at: Any = Field(default=None, description="文件的修改时间，UTC ISO 8601 字符串；可省略")
 
 
 # ── 电脑策略（SandboxHub#111）：缺省或 0 = 平台不限，资源由宿主天花板兜底；响应回显 effective_limits ──
@@ -216,7 +218,12 @@ def _computer_limits(req: AcquireV2Request) -> ComputerLimits:
 def _input_specs(files: Optional[list[InputFileModel]]) -> Optional[list[InputFileSpec]]:
     if files is None:
         return None
-    return [InputFileSpec(path=f.path, bucket=f.bucket, key=f.key, sha256=f.sha256.lower(), size=f.size) for f in files]
+    return [
+        InputFileSpec(
+            path=f.path, bucket=f.bucket, key=f.key, sha256=f.sha256.lower(), size=f.size, modified_at=f.modified_at
+        )
+        for f in files
+    ]
 
 
 # ── 能力 ──────────────────────────────────────────────────────────────────────
