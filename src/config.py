@@ -69,6 +69,7 @@ SYSTEM_KNOBS: tuple[SystemKnob, ...] = (
     SystemKnob("work_area.idle_backstop_ttl", "WORK_AREA_IDLE_BACKSTOP_TTL", "Hub 兜底回收：无 API 往来超过此时长删实例（秒，0=关闭）"),
     SystemKnob("work_area.selftest_interval", "WORK_AREA_SELFTEST_INTERVAL", "隔离自检周期（秒）"),
     SystemKnob("work_area.inputs_cache_max_bytes", "INPUTS_CACHE_MAX_BYTES", "inputs blob 缓存总量上限（字节，0=不限）"),
+    SystemKnob("work_area.inputs_cache_idle_seconds", "INPUTS_CACHE_IDLE_SECONDS", "没有实例引用的 inputs blob 多久没用就删（秒，0=不按时间清）"),
     SystemKnob("work_area.unmount_grace_seconds", "ROLE_MOUNT_UNMOUNT_GRACE", "角色目录挂载引用归零后延迟卸载（秒）"),
     SystemKnob("work_area.list_max_files", "WORK_AREA_LIST_MAX_FILES", "工作区文件列表单次最多条目"),
     SystemKnob("work_area.usage_cache_seconds", "WORK_AREA_USAGE_CACHE_SECONDS", "工作区用量统计缓存（秒）"),
@@ -337,6 +338,7 @@ class Settings(BaseSettings):
     WORK_AREA_IDLE_BACKSTOP_TTL: int = 86400
     WORK_AREA_SELFTEST_INTERVAL: int = 600
     INPUTS_CACHE_MAX_BYTES: int = 20 * 1024**3
+    INPUTS_CACHE_IDLE_SECONDS: int = 86400
     ROLE_MOUNT_UNMOUNT_GRACE: int = 60
     WORK_AREA_LIST_MAX_FILES: int = 5000
     WORK_AREA_USAGE_CACHE_SECONDS: int = 15
