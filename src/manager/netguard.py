@@ -373,7 +373,9 @@ class SelfTest:
 
     def _cleanup_probes_sync(self) -> None:
         for c in self._docker.containers.list(
-            all=True, filters={"label": f"{PROBE_LABEL}={settings.CONTAINER_LABEL}"}
+            all=True,
+            filters={"label": f"{PROBE_LABEL}={settings.CONTAINER_LABEL}"},
+            ignore_removed=True,
         ):
             try:
                 c.remove(force=True)

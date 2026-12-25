@@ -16,6 +16,7 @@ import pytest
 from src import protocol
 from src.computer_policy import ComputerLimits, HostCapacity, InstanceLimits, JobLimits, Quota, Resources
 from src.config import settings
+from src.manager.container_manager import ContainerManager
 from src.manager.fs_sidecar import FsOpError
 from src.manager.inputs_cache import InputsCache
 from src.manager.netguard import Capabilities, Capability, ImageFeatures
@@ -573,6 +574,86 @@ async def test_reconcile_discards_gone_ttl_and_orphans(env, monkeypatch):
     removed = {c.args[0] for c in manager.remove_container.await_args_list}
     assert {"c-sb_orphan", "c-sb_dead", stale.container_info.container_id} <= removed
     assert "c-sb_young" not in removed  # 孤儿宽限期内不动
+
+
+async def test_startup_list_failure_keeps_dirs_and_recovers_next_round(env):
+    """启动时列不出容器：实例目录不删、不算启动成功；下一轮对账列得出来就接回。"""
+    service, manager, sidecar, _ = env
+    service.run_selftest = AsyncMock()
+    sidecar.mounted[SKILLS.key] = True
+    live_dir = sidecar.root / "instances" / "sb_a"
+    live_dir.mkdir(parents=True)
+    manager.list_managed.side_effect = RuntimeError("Docker unavailable")
+    await service.startup()
+    assert service.started is False and live_dir.exists()
+    await service.reconcile_once()  # 还是列不出来：继续等，不动任何东西
+    assert service.started is False and live_dir.exists()
+    manager.remove_container.assert_not_awaited()
+
+    manager.list_managed.side_effect = None
+    manager.list_managed.return_value = [_managed("sb_a", "wa1")]
+    await service.reconcile_once()
+    assert service.started and live_dir.exists()
+    assert [r.sandbox_id for r in service.registry.list_all()] == ["sb_a"]
+    manager.remove_container.assert_not_awaited()
+
+
+async def test_startup_list_failure_does_not_lose_mounts_lost_signal(env):
+    """cr-fs 刚重建的信号只报一次：先列容器再确保 cr-fs，重试时才知道旧挂载已经失效。"""
+    service, manager, sidecar, _ = env
+    service.run_selftest = AsyncMock()
+    sidecar.ensure.side_effect = [True, False]
+    manager.list_managed.side_effect = RuntimeError("Docker unavailable")
+    await service.startup()
+    manager.list_managed.side_effect = None
+    manager.list_managed.return_value = [_managed("sb_a", "wa1", mounts=())]
+    await service.reconcile_once()
+    assert service.started and service.registry.list_all() == []
+    manager.remove_container.assert_awaited_with("c-sb_a")
+
+
+async def test_reconcile_list_failure_keeps_every_instance(env):
+    service, manager, sidecar, _ = env
+    service.run_selftest = AsyncMock()
+    await service.startup()
+    kept, _ = await service.acquire(_spec(wa="wa1"))
+    gone, _ = await service.acquire(_spec(wa="wa2"))
+    # 接上真实的列举：Docker 报错要原样传上来，不能变成空清单
+    real = ContainerManager.__new__(ContainerManager)
+    real._docker = MagicMock()
+    real._docker.containers.list.side_effect = RuntimeError("Docker unavailable")
+    listing, manager.list_managed = manager.list_managed, real.list_managed
+    with pytest.raises(RuntimeError, match="Docker unavailable"):
+        await service.reconcile_once()
+    assert service.registry.list_ready() == [kept, gone]
+    manager.remove_container.assert_not_awaited()
+
+    live = _managed(kept.sandbox_id, "wa1", mounts=())
+    live.container_id = kept.container_info.container_id
+    manager.list_managed = listing
+    manager.list_managed.return_value = [live]  # wa2 的容器这时真的没了
+    await service.reconcile_once()
+    assert service.registry.list_all() == [kept]
+
+
+async def test_reconcile_ignores_instances_that_change_while_listing(env):
+    """列容器期间才就绪的实例不当成消失；期间已释放的不再清一遍，免得清到同工作区的新实例。"""
+    service, manager, _, _ = env
+    service.run_selftest = AsyncMock()
+    await service.startup()
+    released, _ = await service.acquire(_spec(wa="wa1"))
+    created = []
+
+    async def list_managed():
+        await service.release(released.sandbox_id)
+        created.append((await service.acquire(_spec(wa="wa1")))[0])
+        return []
+
+    manager.list_managed = AsyncMock(side_effect=list_managed)
+    service._discard = AsyncMock(wraps=service._discard)
+    await service.reconcile_once()
+    assert service.registry.list_ready() == created
+    assert [c.args[1] for c in service._discard.await_args_list] == ["release"]
 
 
 async def test_reconcile_fs_restart_discards_everything(env):

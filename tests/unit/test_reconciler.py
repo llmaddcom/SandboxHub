@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from src.config import settings
+from src.manager.container_manager import ContainerManager
 from src.manager.reconciler import SandboxReconciler
 from src.manager.registry import SandboxRegistry
 from src.manager.warm_pool import WarmPool
@@ -97,6 +98,15 @@ async def test_startup_destroys_unhealthy_or_unclean_warm(parts):
     await reconciler.startup()
     removed = {c.args[0] for c in manager.remove_container.await_args_list}
     assert removed == {"c_dead", "c_dirty"}
+    assert pool.container_ids() == set()
+
+
+@pytest.mark.asyncio
+async def test_startup_survives_list_failure_and_removes_nothing(parts):
+    _, pool, reconciler, manager = parts
+    manager.list_managed.side_effect = RuntimeError("Docker unavailable")
+    await reconciler.startup()  # 列不出容器不阻止服务启动
+    manager.remove_container.assert_not_called()
     assert pool.container_ids() == set()
 
 
@@ -370,3 +380,77 @@ async def test_pool_entry_kept_when_container_alive(parts):
     manager.list_managed.return_value = [make_managed("alive")]
     await reconciler.reconcile_once()
     assert pool.container_ids() == {"alive"}
+
+
+# ── 列容器失败 / 列容器期间状态变化 ──────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_docker_failure_reaches_reconcile_as_error_not_empty_list(parts):
+    """接上真实的 ContainerManager：Docker 报错时整轮放弃，不当成一台都没有。"""
+    registry, pool, reconciler, manager = parts
+    record = await registry.register(make_info("c_alloc"), user_id="u1", role_id="r1")
+    await pool.restore(make_info("c_pool", ip="172.17.0.6"))
+    real = ContainerManager.__new__(ContainerManager)
+    real._docker = MagicMock()
+    real._docker.containers.list.side_effect = RuntimeError("Docker unavailable")
+    manager.list_managed = real.list_managed
+    with pytest.raises(RuntimeError, match="Docker unavailable"):
+        await reconciler.reconcile_once()
+    assert await registry.get(record.sandbox_id) is record
+    assert pool.container_ids() == {"c_pool"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_call", [1, 2])
+async def test_list_failure_keeps_records_and_pool(parts, failing_call):
+    """一轮里列两次容器，任一次失败都不摘记录；下一轮列得出来就照常对账。"""
+    registry, pool, reconciler, manager = parts
+    record = await registry.register(make_info("c_alloc"), user_id="u1", role_id="r1")
+    await pool.restore(make_info("c_pool", ip="172.17.0.6"))
+    live = [make_managed("c_alloc"), make_managed("c_pool", ip="172.17.0.6")]
+    failure = RuntimeError("Docker unavailable")
+    manager.list_managed.side_effect = [failure] if failing_call == 1 else [live, failure]
+    with pytest.raises(RuntimeError, match="Docker unavailable"):
+        await reconciler.reconcile_once()
+    assert await registry.get(record.sandbox_id) is record
+    assert pool.container_ids() == {"c_pool"}
+    manager.remove_container.assert_not_called()
+
+    manager.list_managed.side_effect = None
+    manager.list_managed.return_value = [make_managed("c_alloc")]  # c_pool 这时真的没了
+    await reconciler.reconcile_once()
+    assert await registry.get(record.sandbox_id) is record
+    assert pool.container_ids() == set()
+
+
+@pytest.mark.asyncio
+async def test_sandbox_ready_while_listing_is_not_treated_as_vanished(parts):
+    """列容器期间才就绪的沙盒不在这次清单里，不能当成已经消失。"""
+    registry, pool, reconciler, manager = parts
+
+    async def list_managed():
+        if manager.list_managed.await_count == 1:
+            await registry.register(make_info("c_new"), user_id="u1", role_id="r1")
+            await pool.restore(make_info("c_warm", ip="172.17.0.6"))
+            return []
+        return [make_managed("c_new"), make_managed("c_warm", ip="172.17.0.6")]
+
+    manager.list_managed = AsyncMock(side_effect=list_managed)
+    await reconciler.reconcile_once()
+    assert await registry.find_active("u1", "r1") is not None
+    assert pool.container_ids() == {"c_warm"}
+
+
+@pytest.mark.asyncio
+async def test_warm_container_pooled_while_listing_is_not_pruned(parts):
+    _, pool, reconciler, manager = parts
+
+    async def list_managed():
+        if manager.list_managed.await_count == 2:  # 核对池记录的那一次
+            await pool.restore(make_info("c_warm"))
+        return []
+
+    manager.list_managed = AsyncMock(side_effect=list_managed)
+    await reconciler.reconcile_once()
+    assert pool.container_ids() == {"c_warm"}
