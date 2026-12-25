@@ -988,6 +988,7 @@ not exceed `ceiling_memory_mb`, lower the value, otherwise one instance may stil
 | `host.ceiling_pids` | 8192 | Processes and threads per instance |
 | `host.ceiling_shm_mb` | 2048 | `/dev/shm` per instance (MB) |
 | `host.default_shm_mb` | 2048 | `/dev/shm` when the request has no `shm_mb` (Docker has no "unlimited"); must be > 0 |
+| `host.blocked_egress_ports` | `[25]` | Outbound TCP ports v2 instances cannot reach; `[]` = block none. Networks in `NETGUARD_EGRESS_ALLOW_CIDRS` are exempt. Applied by netguard at Hub start and on every reconcile |
 | `work_area.jobs_wait_max` | 60 | Cap of one `GET /v2/work-areas/{id}/jobs` long-poll in seconds (`0` = uncapped) |
 | `work_area.idle_backstop_ttl` | 86400 | Hub backstop for instances without API traffic; work areas remain |
 

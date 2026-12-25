@@ -78,6 +78,7 @@ SYSTEM_KNOBS: tuple[SystemKnob, ...] = (
     SystemKnob("host.ceiling_pids", "HOST_CEILING_PIDS", "平台请求的单实例进程数天花板（0=不封顶）"),
     SystemKnob("host.ceiling_shm_mb", "HOST_CEILING_SHM_MB", "平台请求的单实例 /dev/shm 天花板（MB，0=不封顶）"),
     SystemKnob("host.default_shm_mb", "HOST_DEFAULT_SHM_MB", "平台没给 shm_mb（或给 0）时实例 /dev/shm 的大小（MB，须大于 0）"),
+    SystemKnob("host.blocked_egress_ports", "HOST_BLOCKED_EGRESS_PORTS", "v2 实例不能连的对外 TCP 端口（空列表=不封）"),
 )
 SYSTEM_FIELDS: frozenset[str] = frozenset(k.field for k in SYSTEM_KNOBS)
 
@@ -345,6 +346,7 @@ class Settings(BaseSettings):
     HOST_CEILING_PIDS: int = Field(default=8192, ge=0)
     HOST_CEILING_SHM_MB: int = Field(default=2048, ge=0)
     HOST_DEFAULT_SHM_MB: int = Field(default=2048, gt=0)
+    HOST_BLOCKED_EGRESS_PORTS: list[Annotated[int, Field(ge=1, le=65535)]] = [25]
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
 

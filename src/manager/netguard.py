@@ -6,7 +6,7 @@ netguard：v2 网络隔离规则与自检（ADR 0025）
 
 - ``CRSB-<h>-F``（DOCKER-USER 第 1 条跳入）：网关进出放行；网关自身流量照常；拦截经 DNAT
   的连接（Docker 发布到宿主的端口，如 MinIO 9000）；拦截发往私网 / CGNAT / 链路本地的流量
-  （白名单 CIDR 除外）。
+  （白名单 CIDR 除外）；拦截 ``host.blocked_egress_ports`` 里的对外 TCP 端口（同样除外）。
 - ``CRSB-<h>-I``（INPUT 第 1 条跳入）：已建立连接的回包放行（Hub → 实例 API 依赖它）；
   网关放行；白名单端口放行；其余从 v2 网桥到宿主的新连接一律丢弃。
 
@@ -65,7 +65,11 @@ def chain_names() -> tuple[str, str]:
 
 
 def build_rules(
-    bridges: list[BridgeInfo], *, allow_ports: list[int], allow_cidrs: list[str]
+    bridges: list[BridgeInfo],
+    *,
+    allow_ports: list[int],
+    allow_cidrs: list[str],
+    blocked_ports: list[int],
 ) -> str:
     """生成 iptables-restore 输入（filter 表，只声明 / 替换本 Hub 的两条链）。"""
     fwd, inp = chain_names()
@@ -80,6 +84,9 @@ def build_rules(
         ]
         lines += [f"-A {fwd} -i {br} ! -o {br} -d {cidr} -j RETURN" for cidr in allow_cidrs]
         lines += [f"-A {fwd} -i {br} ! -o {br} -d {cidr} -j DROP" for cidr in PRIVATE_CIDRS]
+        lines += [
+            f"-A {fwd} -i {br} ! -o {br} -p tcp --dport {port} -j DROP" for port in blocked_ports
+        ]
         lines += [
             f"-A {inp} -i {br} -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN",
             f"-A {inp} -i {br} -s {gw} -j RETURN",
@@ -118,6 +125,7 @@ class NetGuard:
                 bridges,
                 allow_ports=settings.netguard_host_allow_ports(),
                 allow_cidrs=settings.netguard_egress_allow_cidrs(),
+                blocked_ports=settings.HOST_BLOCKED_EGRESS_PORTS,
             )
             fwd, inp = chain_names()
             name = f"netguard-{fwd}.rules"
