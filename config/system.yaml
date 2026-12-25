@@ -96,6 +96,8 @@ work_area:
   selftest_interval: 600
   # inputs blob 缓存总量上限（字节），超出按最近最少使用淘汰未被任何实例引用的 blob；0 = 不限
   inputs_cache_max_bytes: 21474836480
+  # 没有实例引用的 inputs blob 多久没用就删（秒），用户删掉的文件不会一直留在本地；0 = 不按时间清
+  inputs_cache_idle_seconds: 86400
   # 角色目录挂载引用归零后延迟卸载（秒），避免同一数字人连续回合反复挂卸
   unmount_grace_seconds: 60
   # 工作区文件列表单次最多返回条目，超出标记 truncated；经 capabilities.protocol 上报

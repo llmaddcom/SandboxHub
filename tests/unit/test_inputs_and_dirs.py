@@ -261,6 +261,26 @@ async def test_evict_keeps_linked_blobs(cache_and_client):
     assert not cache.blob_path("u1", s_loose.sha256).exists()
 
 
+@pytest.mark.parametrize("max_bytes", [0, 10**9])
+async def test_unused_blobs_expire_even_below_the_size_cap(cache_and_client, max_bytes):
+    """没有实例引用、太久没用的 blob 到时就删；被引用的和刚用过的留着，再用到会重新下载。"""
+    cache, client, root = cache_and_client
+    linked, stale, fresh = (_spec(n, n.encode() * 50, key=n) for n in ("linked", "stale", "fresh"))
+    for spec in (linked, stale, fresh):
+        client.objects[("b", spec.key)] = spec.key.encode() * 50
+    await cache.materialize(root / "instances" / "sb_1", "u1", [linked])
+    for spec in (stale, fresh):
+        await cache.ensure_blob("u1", spec)
+    day_ago = time.time() - 90_000
+    for spec in (linked, stale):
+        os.utime(cache.blob_path("u1", spec.sha256), (day_ago, day_ago))
+    assert await cache.evict(max_bytes=max_bytes, idle_seconds=0) == 0
+    assert await cache.evict(max_bytes=max_bytes, idle_seconds=86_400) == 1
+    assert not cache.blob_path("u1", stale.sha256).exists()
+    assert cache.blob_path("u1", linked.sha256).exists() and cache.blob_path("u1", fresh.sha256).exists()
+    assert (await cache.ensure_blob("u1", stale)).read_bytes() == b"stale" * 50
+
+
 async def test_repeated_sync_keeps_modified_time(cache_and_client):
     """#70：同步和缓存命中只记访问时间，用户看到的修改时间不变（文件是 blob 的硬链接）。"""
     cache, client, root = cache_and_client
@@ -336,7 +356,7 @@ async def test_evict_orders_by_last_use_not_modified_time(cache_and_client):
     os.utime(cache.blob_path("u1", used.sha256), (1_000, 1_000))
     os.utime(cache.blob_path("u1", idle.sha256), (2_000, 2_000))
     await cache.ensure_blob("u1", used)  # 命中缓存
-    assert await cache.evict(max_bytes=100) == 1
+    assert await cache.evict(max_bytes=100, idle_seconds=0) == 1
     assert cache.blob_path("u1", used.sha256).exists() and not cache.blob_path("u1", idle.sha256).exists()
 
 
