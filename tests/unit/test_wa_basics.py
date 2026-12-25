@@ -15,6 +15,7 @@ from src.manager.netguard import (
     Capabilities,
     Capability,
     ImageFeatures,
+    NetGuard,
     SelfTest,
     _is_loopback,
     build_rules,
@@ -199,7 +200,9 @@ def test_chain_names_short_and_scoped(monkeypatch):
 
 
 def test_build_rules_covers_every_bridge():
-    rules = build_rules(_bridges(), allow_ports=[8118], allow_cidrs=["10.9.0.0/16"])
+    rules = build_rules(
+        _bridges(), allow_ports=[8118], allow_cidrs=["10.9.0.0/16"], blocked_ports=[]
+    )
     fwd, inp = chain_names()
     lines = rules.splitlines()
     assert lines[0] == "*filter" and lines[-1] == "COMMIT"
@@ -221,8 +224,34 @@ def test_build_rules_covers_every_bridge():
 
 
 def test_build_rules_without_bridges_only_resets_chains():
-    rules = build_rules([], allow_ports=[], allow_cidrs=[])
+    rules = build_rules([], allow_ports=[], allow_cidrs=[], blocked_ports=[25])
     assert "-A " not in rules and "COMMIT" in rules
+
+
+def test_build_rules_blocks_only_listed_egress_ports():
+    """清单里的对外端口在每张网桥上都丢弃，其余端口不出现；放行的网段排在它前面。"""
+    fwd, _ = chain_names()
+    kwargs = {"allow_ports": [], "allow_cidrs": ["10.9.0.0/16"]}
+    lines = build_rules(_bridges(), **kwargs, blocked_ports=[25, 2525]).splitlines()
+    for br in ("br-aaa", "br-bbb"):
+        allow = lines.index(f"-A {fwd} -i {br} ! -o {br} -d 10.9.0.0/16 -j RETURN")
+        for port in (25, 2525):
+            assert allow < lines.index(f"-A {fwd} -i {br} ! -o {br} -p tcp --dport {port} -j DROP")
+    # 空清单 = 不封，其余规则不变
+    unblocked = build_rules(_bridges(), **kwargs, blocked_ports=[]).splitlines()
+    assert unblocked == [line for line in lines if "--dport" not in line]
+
+
+async def test_apply_sends_blocked_ports_again_after_restart(monkeypatch, tmp_path):
+    """Hub 重启后第一次下发（与每次对账）都带上封端口的规则，不依赖上一个进程留下的状态。"""
+    monkeypatch.setattr(settings, "HOST_BLOCKED_EGRESS_PORTS", [25])
+    sidecar = MagicMock()
+    sidecar.exec = AsyncMock(return_value=(0, b"", b""))
+    sidecar.host_path = lambda *parts: tmp_path / parts[-1]
+    for _ in range(2):  # 每个 NetGuard 对应一次 Hub 启动
+        rules = await NetGuard(sidecar, MagicMock()).apply(_bridges())
+        assert rules.count("-p tcp --dport 25 -j DROP") == len(_bridges())
+        assert (tmp_path / f"netguard-{chain_names()[0]}.rules").read_text() == rules
 
 
 @pytest.mark.parametrize(

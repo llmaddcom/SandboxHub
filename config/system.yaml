@@ -119,3 +119,6 @@ host:
   ceiling_shm_mb: 2048
   # 平台没给 shm_mb（或给 0）时 /dev/shm 的大小（MB）。Docker 没有「不限」，须大于 0
   default_shm_mb: 2048
+  # v2 实例不能连的对外 TCP 端口；[] = 不封。默认只封直接投递邮件的 25，登录邮箱服务发信的 465、587 可用。
+  # NETGUARD_EGRESS_ALLOW_CIDRS 放行的网段不受限
+  blocked_egress_ports: [25]
