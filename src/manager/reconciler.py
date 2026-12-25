@@ -60,7 +60,12 @@ class SandboxReconciler:
 
     async def startup(self) -> None:
         """服务启动时对 Docker 遗留的受管容器做一次性处置（在开始服务前完成）。"""
-        managed = await self._list_v1()
+        try:
+            managed = await self._list_v1()
+        except Exception as e:
+            # 不因此拒绝启动：v1 的分配关系随进程丢失，遗留容器本就只能清掉或复位，交给周期对账按孤儿处理
+            logger.warning(f"启动恢复：列不出容器，遗留容器留给周期对账 | err={e}")
+            return
         adopted = 0
         for c in managed:
             if c.status != "running":
@@ -135,6 +140,8 @@ class SandboxReconciler:
                     logger.warning(f"v2 实例对账失败，下一轮重试 | err={e}")
 
     async def reconcile_once(self) -> None:
+        # 先取在册名单再列容器：列举期间才就绪的沙盒不在清单里，不能当成已经消失
+        registered = self._registry.list_ready()
         managed = await self._list_v1()
         now = datetime.now(tz=timezone.utc)
 
@@ -160,7 +167,7 @@ class SandboxReconciler:
 
         # 3) 在册 ready 但容器已从 Docker 消失（如被手动 docker rm）：驱逐记录。
         managed_running = {c.container_id for c in managed if c.status == "running"}
-        for record in self._registry.list_ready():
+        for record in registered:
             if record.container_info.container_id not in managed_running:
                 logger.warning(
                     f"沙盒容器已消失，驱逐记录 | id={record.sandbox_id} "
@@ -170,10 +177,11 @@ class SandboxReconciler:
 
         # 3b) 在池但容器已从 Docker 消失（如被手动 docker rm -f）：摘除池记录，
         #     否则 maintain 以为池是满的不再补充、acquire 才能兜底发现。
-        #     取新鲜列表防「刚建好尚未入池」的误摘：容器总是先创建成功才入池，
-        #     在池的容器必然已存在于 Docker，新列表缺失即真消失。
+        #     先取池名单、再取新鲜列表，防「刚建好就入池」的误摘：容器总是先创建成功
+        #     才入池，在池的容器必然已存在于 Docker，新列表缺失即真消失。
+        pooled = self._pool.container_ids()
         fresh_ids = {c.container_id for c in await self._list_v1()}
-        for cid in self._pool.container_ids() - fresh_ids:
+        for cid in pooled - fresh_ids:
             removed = await self._pool.remove_by_id(cid)
             if removed is not None:
                 logger.warning(

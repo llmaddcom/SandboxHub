@@ -121,7 +121,7 @@ class ContainerManager:
             return
         # A failed inventory must never be interpreted as an empty inventory.
         containers = await asyncio.to_thread(self._docker.containers.list, all=True,
-            filters={"label": f"{settings.CONTAINER_LABEL}=true"})
+            filters={"label": f"{settings.CONTAINER_LABEL}=true"}, ignore_removed=True)
         mounted = {mount["Source"] for container in containers for mount in container.attrs.get("Mounts", [])
                    if mount.get("Destination") == "/inputs" and mount.get("Source")}
         await InputsCache(root).prune_v1_views(mounted)
@@ -307,52 +307,55 @@ class ContainerManager:
             logger.warning(f"删除容器失败 | id={container_id} | err={e}")
 
     def _list_managed_sync(self) -> list[ManagedContainer]:
-        """列出所有 sandboxhub.managed=true 的容器（含非 running 的），供对账使用。"""
-        try:
-            containers = self._docker.containers.list(
-                all=True,
-                filters={"label": f"{settings.CONTAINER_LABEL}=true"},
-            )
-        except Exception as e:
-            logger.warning(f"列出管理容器失败: {e}")
-            return []
+        """列出所有 sandboxhub.managed=true 的容器（含非 running 的），供对账使用。
+
+        列举或读取失败一律抛错：对账按「清单里没有」清理在册沙盒，清单不全会误删在跑的。
+        逐台查询时刚好被删的容器确实已经没了，跳过。
+        """
+        containers = self._docker.containers.list(
+            all=True,
+            filters={"label": f"{settings.CONTAINER_LABEL}=true"},
+            ignore_removed=True,
+        )
         result: list[ManagedContainer] = []
         for c in containers:
             try:
-                ip = ""
-                if c.status == "running":
-                    try:
-                        ip = self._get_container_ip(c)
-                    except RuntimeError:
-                        ip = ""
-                token = ""
-                limits = None
-                if c.labels.get(V2_LABEL) == "true":
-                    env = dict(
-                        e.split("=", 1) for e in c.attrs.get("Config", {}).get("Env") or [] if "=" in e
-                    )
-                    token = env.get("SANDBOX_API_TOKEN", "")
-                    # 实例实际在用的上限：重启收养后与新请求比对，决定复用还是重建
-                    limits = InstanceLimits.from_container(c.attrs.get("HostConfig") or {}, env)
-                result.append(
-                    ManagedContainer(
-                        container_id=c.id,
-                        container_name=c.name,
-                        status=c.status,
-                        sandbox_type=c.labels.get("sandboxhub.type", "ubuntu"),
-                        mounted=c.labels.get(_MOUNTED_LABEL) == "true",
-                        created_at=_parse_docker_time(c.attrs.get("Created", "")),
-                        container_ip=ip,
-                        env_injected=c.labels.get(_ENV_LABEL) == "true",
-                        network=self._container_network(c),
-                        labels=dict(c.labels),
-                        api_token=token,
-                        limits=limits,
-                    )
-                )
+                result.append(self._managed_view(c))
             except Exception as e:
-                logger.warning(f"读取容器信息失败，本轮跳过 | err={e}")
+                raise RuntimeError(f"读取容器信息失败 | id={c.id} | err={e}") from e
         return result
+
+    def _managed_view(self, c) -> ManagedContainer:
+        """单台容器的对账视图；还没分到 IP 的留空，其余读不出的抛错。"""
+        ip = ""
+        if c.status == "running":
+            try:
+                ip = self._get_container_ip(c)
+            except RuntimeError:
+                ip = ""
+        token = ""
+        limits = None
+        if c.labels.get(V2_LABEL) == "true":
+            env = dict(
+                e.split("=", 1) for e in c.attrs.get("Config", {}).get("Env") or [] if "=" in e
+            )
+            token = env.get("SANDBOX_API_TOKEN", "")
+            # 实例实际在用的上限：重启收养后与新请求比对，决定复用还是重建
+            limits = InstanceLimits.from_container(c.attrs.get("HostConfig") or {}, env)
+        return ManagedContainer(
+            container_id=c.id,
+            container_name=c.name,
+            status=c.status,
+            sandbox_type=c.labels.get("sandboxhub.type", "ubuntu"),
+            mounted=c.labels.get(_MOUNTED_LABEL) == "true",
+            created_at=_parse_docker_time(c.attrs.get("Created", "")),
+            container_ip=ip,
+            env_injected=c.labels.get(_ENV_LABEL) == "true",
+            network=self._container_network(c),
+            labels=dict(c.labels),
+            api_token=token,
+            limits=limits,
+        )
 
     # ── 异步公开接口 ──────────────────────────────────────────────────────────
 
@@ -689,7 +692,7 @@ class ContainerManager:
                 removed.raise_for_status()
 
     async def list_managed(self) -> list[ManagedContainer]:
-        """列出 Docker 侧全部受管容器（含已停止的），供 Reconciler 对账。"""
+        """列出 Docker 侧全部受管容器（含已停止的），供 Reconciler 对账。列不出来时抛错，不回空清单。"""
         return await asyncio.to_thread(self._list_managed_sync)
 
     # ── v2：按工作区分配的执行实例（ADR 0025）──────────────────────────────────

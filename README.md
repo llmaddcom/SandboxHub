@@ -60,7 +60,7 @@ SandboxHub adds on top:
 - **Warm pool** — pre-warmed containers eliminate cold-start latency (<100ms acquire)
 - **Registry** — tracks allocated containers per `(user_id, role_id)` pair, enables reuse
 - **HTTP proxy layer** — single ingress point; routes all tool calls to the right container
-- **Reconciler** — self-healing lifecycle: health-check on acquire (dead sandboxes evicted and transparently re-created), startup recovery after host/service restarts (stopped containers removed, leftover warm containers reset then re-adopted), periodic sweep that destroys untracked orphan containers and auto-reclaims idle sandboxes
+- **Reconciler** — self-healing lifecycle: health-check on acquire (dead sandboxes evicted and transparently re-created), startup recovery after host/service restarts (stopped containers removed, leftover warm containers reset then re-adopted), periodic sweep that destroys untracked orphan containers and auto-reclaims idle sandboxes (a round is skipped when containers cannot be listed; tracked sandboxes are left alone)
 - **Job-based terminal** — `execute(wait)` / `wait(cursor)` / `kill`: commands run as jobs (tmux windows) in a per-conversation tmux session (cwd / exported env survive across calls), several jobs may run in parallel, callers long-poll in chunks, no default timeout and no upper bound (issue #30); full output lands in `/tmp/cr-jobs/<job_id>.log`
 - **SSE streaming** — `POST /api/terminal/execute/stream` streams stdout in real-time (extends the original polling model)
 - **Multi-arch Dockerfile** — builds on both amd64 (Google Chrome) and arm64 (Chromium)
