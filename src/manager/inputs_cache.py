@@ -7,7 +7,7 @@ inputs 视图：用户 blob 本地缓存 + 每实例硬链接目录（ADR 0025�
 不替换目录（实例里的 bind 指向目录 inode）。
 
 硬链接要求 Hub 进程拥有 blob（``fs.protected_hardlinks``），所以下载由 Hub 自己完成，
-不经 cr-fs。缓存超过上限时按最近使用时间淘汰未被任何视图引用（``st_nlink == 1``）的 blob。
+不经 cr-fs。未被任何视图引用（``st_nlink == 1``）的 blob，太久没用就删，缓存超过上限时再按最近使用时间淘汰。
 
 视图里的文件就是 blob 本身，所以最近使用时间只记在 atime，mtime 留给用户看：清单带
 ``modified_at`` 就设成它，没带则不动（#70）。内容相同的多个路径是同一个 blob，共用一个时间。
@@ -325,8 +325,8 @@ class InputsCache:
 
     # ── 淘汰 ────────────────────────────────────────────────────────────────
 
-    def _evict_sync(self, max_bytes: int) -> int:
-        if max_bytes <= 0 or not self._root.is_dir():
+    def _evict_sync(self, max_bytes: int, idle_seconds: int) -> int:
+        if (max_bytes <= 0 and idle_seconds <= 0) or not self._root.is_dir():
             return 0
         blobs: list[tuple[float, int, Path, int]] = []
         total = 0
@@ -341,8 +341,9 @@ class InputsCache:
                 total += st.st_size
                 blobs.append((st.st_atime, st.st_size, blob, st.st_nlink))
         removed = 0
-        for _, size, blob, nlink in sorted(blobs):
-            if total <= max_bytes:
+        idle_before = time.time() - idle_seconds if idle_seconds > 0 else float("-inf")
+        for used_at, size, blob, nlink in sorted(blobs):
+            if used_at >= idle_before and (max_bytes <= 0 or total <= max_bytes):
                 break
             if nlink > 1 or blob.name.endswith(".part"):
                 continue
@@ -351,9 +352,10 @@ class InputsCache:
             removed += 1
         return removed
 
-    async def evict(self, max_bytes: Optional[int] = None) -> int:
+    async def evict(self, max_bytes: Optional[int] = None, idle_seconds: Optional[int] = None) -> int:
         limit = settings.INPUTS_CACHE_MAX_BYTES if max_bytes is None else max_bytes
-        removed = await asyncio.to_thread(self._evict_sync, limit)
+        idle = settings.INPUTS_CACHE_IDLE_SECONDS if idle_seconds is None else idle_seconds
+        removed = await asyncio.to_thread(self._evict_sync, limit, idle)
         if removed:
             logger.info(f"inputs blob 缓存淘汰 | removed={removed}")
         return removed

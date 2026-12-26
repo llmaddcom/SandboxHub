@@ -137,6 +137,81 @@ async def test_failed_docker_inventory_never_deletes_input_views(mock_docker, tm
     assert (view / "report.txt").read_text() == "private source"
 
 
+# ── 列容器：查不到的那台跳过，其余失败一律抛错 ───────────────────────────────
+
+
+def _inspect_payload(cid: str, status: str = "running", source: str = "") -> dict:
+    return {
+        "Id": cid,
+        "Name": f"/cr-{cid}",
+        "Created": "",
+        "State": {"Status": status},
+        "Config": {"Labels": {settings.CONTAINER_LABEL: "true"}, "Env": []},
+        "HostConfig": {},
+        "NetworkSettings": {"Networks": {"net": {"IPAddress": "172.30.0.5"}}},
+        "Mounts": [{"Destination": "/inputs", "Source": source}] if source else [],
+    }
+
+
+def _use_docker_collection(client, payloads: list[dict], removed: set[str]) -> None:
+    """用 docker 库真实的 list() 逐台查询；``removed`` 里的容器列得到、再查时已经被删。"""
+    from docker.errors import NotFound
+    from docker.models.containers import ContainerCollection
+
+    by_id = {p["Id"]: p for p in payloads}
+
+    def inspect(cid):
+        if cid in removed:
+            raise NotFound(f"No such container: {cid}")
+        return by_id[cid]
+
+    client.api.containers.return_value = [{"Id": cid} for cid in by_id]
+    client.api.inspect_container.side_effect = inspect
+    client.containers = ContainerCollection(client=client)
+
+
+async def test_list_managed_skips_only_the_container_removed_meanwhile(mock_docker):
+    _use_docker_collection(mock_docker, [_inspect_payload(c) for c in ("a", "b", "c")], {"b"})
+    assert [c.container_id for c in await ContainerManager().list_managed()] == ["a", "c"]
+
+
+async def test_list_managed_raises_when_docker_fails(mock_docker):
+    mock_docker.containers.list.side_effect = RuntimeError("Docker unavailable")
+    with pytest.raises(RuntimeError, match="Docker unavailable"):
+        await ContainerManager().list_managed()
+
+
+async def test_list_managed_raises_when_one_container_is_unreadable(mock_docker):
+    """读不出信息的容器不能悄悄漏掉：漏掉的会被当成已经消失。"""
+    broken = _inspect_payload("broken")
+    broken["Config"]["Labels"] = "not a mapping"
+    _use_docker_collection(mock_docker, [_inspect_payload("a"), broken], set())
+    with pytest.raises(RuntimeError, match="broken"):
+        await ContainerManager().list_managed()
+
+
+async def test_prune_input_views_continues_when_a_container_was_removed_meanwhile(
+    mock_docker, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "WORK_AREA_ROOT", str(tmp_path))
+    (tmp_path / "v1-inputs").mkdir()
+    prune = AsyncMock()
+    monkeypatch.setattr("src.manager.inputs_cache.InputsCache.prune_v1_views", prune)
+    _use_docker_collection(
+        mock_docker, [_inspect_payload("a", source="/host/a"), _inspect_payload("b")], {"b"}
+    )
+    await ContainerManager().prune_input_views()
+    prune.assert_awaited_once_with({"/host/a"})
+
+
+def test_probe_cleanup_continues_when_a_probe_was_removed_meanwhile(mock_docker):
+    from src.manager.netguard import SelfTest
+
+    _use_docker_collection(mock_docker, [_inspect_payload(c) for c in ("p1", "p2")], {"p1"})
+    SelfTest(MagicMock(), MagicMock(), ContainerManager())._cleanup_probes_sync()
+    assert [c.args[0] for c in mock_docker.api.remove_container.call_args_list] == ["p2"]
+
+
 # ── SANDBOX_KEEP_DNS 注入（entrypoint 据此跳过 resolv.conf 覆写）─────────────────
 
 

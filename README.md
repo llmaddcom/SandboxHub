@@ -60,7 +60,7 @@ SandboxHub adds on top:
 - **Warm pool** — pre-warmed containers eliminate cold-start latency (<100ms acquire)
 - **Registry** — tracks allocated containers per `(user_id, role_id)` pair, enables reuse
 - **HTTP proxy layer** — single ingress point; routes all tool calls to the right container
-- **Reconciler** — self-healing lifecycle: health-check on acquire (dead sandboxes evicted and transparently re-created), startup recovery after host/service restarts (stopped containers removed, leftover warm containers reset then re-adopted), periodic sweep that destroys untracked orphan containers and auto-reclaims idle sandboxes
+- **Reconciler** — self-healing lifecycle: health-check on acquire (dead sandboxes evicted and transparently re-created), startup recovery after host/service restarts (stopped containers removed, leftover warm containers reset then re-adopted), periodic sweep that destroys untracked orphan containers and auto-reclaims idle sandboxes (a round is skipped when containers cannot be listed; tracked sandboxes are left alone)
 - **Job-based terminal** — `execute(wait)` / `wait(cursor)` / `kill`: commands run as jobs (tmux windows) in a per-conversation tmux session (cwd / exported env survive across calls), several jobs may run in parallel, callers long-poll in chunks, no default timeout and no upper bound (issue #30); full output lands in `/tmp/cr-jobs/<job_id>.log`
 - **SSE streaming** — `POST /api/terminal/execute/stream` streams stdout in real-time (extends the original polling model)
 - **Multi-arch Dockerfile** — builds on both amd64 (Google Chrome) and arm64 (Chromium)
@@ -988,6 +988,7 @@ not exceed `ceiling_memory_mb`, lower the value, otherwise one instance may stil
 | `host.ceiling_pids` | 8192 | Processes and threads per instance |
 | `host.ceiling_shm_mb` | 2048 | `/dev/shm` per instance (MB) |
 | `host.default_shm_mb` | 2048 | `/dev/shm` when the request has no `shm_mb` (Docker has no "unlimited"); must be > 0 |
+| `host.blocked_egress_ports` | `[25]` | Outbound TCP ports v2 instances cannot reach; `[]` = block none. Networks in `NETGUARD_EGRESS_ALLOW_CIDRS` are exempt. Applied by netguard at Hub start and on every reconcile |
 | `work_area.jobs_wait_max` | 60 | Cap of one `GET /v2/work-areas/{id}/jobs` long-poll in seconds (`0` = uncapped) |
 | `work_area.idle_backstop_ttl` | 86400 | Hub backstop for instances without API traffic; work areas remain |
 

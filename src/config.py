@@ -69,6 +69,7 @@ SYSTEM_KNOBS: tuple[SystemKnob, ...] = (
     SystemKnob("work_area.idle_backstop_ttl", "WORK_AREA_IDLE_BACKSTOP_TTL", "Hub 兜底回收：无 API 往来超过此时长删实例（秒，0=关闭）"),
     SystemKnob("work_area.selftest_interval", "WORK_AREA_SELFTEST_INTERVAL", "隔离自检周期（秒）"),
     SystemKnob("work_area.inputs_cache_max_bytes", "INPUTS_CACHE_MAX_BYTES", "inputs blob 缓存总量上限（字节，0=不限）"),
+    SystemKnob("work_area.inputs_cache_idle_seconds", "INPUTS_CACHE_IDLE_SECONDS", "没有实例引用的 inputs blob 多久没用就删（秒，0=不按时间清）"),
     SystemKnob("work_area.unmount_grace_seconds", "ROLE_MOUNT_UNMOUNT_GRACE", "角色目录挂载引用归零后延迟卸载（秒）"),
     SystemKnob("work_area.list_max_files", "WORK_AREA_LIST_MAX_FILES", "工作区文件列表单次最多条目"),
     SystemKnob("work_area.usage_cache_seconds", "WORK_AREA_USAGE_CACHE_SECONDS", "工作区用量统计缓存（秒）"),
@@ -78,6 +79,7 @@ SYSTEM_KNOBS: tuple[SystemKnob, ...] = (
     SystemKnob("host.ceiling_pids", "HOST_CEILING_PIDS", "平台请求的单实例进程数天花板（0=不封顶）"),
     SystemKnob("host.ceiling_shm_mb", "HOST_CEILING_SHM_MB", "平台请求的单实例 /dev/shm 天花板（MB，0=不封顶）"),
     SystemKnob("host.default_shm_mb", "HOST_DEFAULT_SHM_MB", "平台没给 shm_mb（或给 0）时实例 /dev/shm 的大小（MB，须大于 0）"),
+    SystemKnob("host.blocked_egress_ports", "HOST_BLOCKED_EGRESS_PORTS", "v2 实例不能连的对外 TCP 端口（空列表=不封）"),
 )
 SYSTEM_FIELDS: frozenset[str] = frozenset(k.field for k in SYSTEM_KNOBS)
 
@@ -336,6 +338,7 @@ class Settings(BaseSettings):
     WORK_AREA_IDLE_BACKSTOP_TTL: int = 86400
     WORK_AREA_SELFTEST_INTERVAL: int = 600
     INPUTS_CACHE_MAX_BYTES: int = 20 * 1024**3
+    INPUTS_CACHE_IDLE_SECONDS: int = 86400
     ROLE_MOUNT_UNMOUNT_GRACE: int = 60
     WORK_AREA_LIST_MAX_FILES: int = 5000
     WORK_AREA_USAGE_CACHE_SECONDS: int = 15
@@ -345,6 +348,7 @@ class Settings(BaseSettings):
     HOST_CEILING_PIDS: int = Field(default=8192, ge=0)
     HOST_CEILING_SHM_MB: int = Field(default=2048, ge=0)
     HOST_DEFAULT_SHM_MB: int = Field(default=2048, gt=0)
+    HOST_BLOCKED_EGRESS_PORTS: list[Annotated[int, Field(ge=1, le=65535)]] = [25]
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
 

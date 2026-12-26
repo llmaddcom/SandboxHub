@@ -80,6 +80,16 @@ def test_checked_in_system_yaml_loads_without_warnings():
         s = load_settings(env_file=None)
     assert not [r for r in records if "system.yaml" in r], records
     assert s.image_for_type("ubuntu") == s.DOCKER_IMAGE_UBUNTU
+    assert s.HOST_BLOCKED_EGRESS_PORTS == [25]
+
+
+def test_blocked_egress_ports_empty_list_means_none(tmp_path):
+    """空列表是有效值（不封），不回退默认；端口不合法时回退默认，不会变成不封。"""
+    path = tmp_path / "system.yaml"
+    path.write_text("host:\n  blocked_egress_ports: []\n", encoding="utf-8")
+    assert load_settings(system_yaml=path, env_file=None).HOST_BLOCKED_EGRESS_PORTS == []
+    path.write_text("host:\n  blocked_egress_ports: [25, 0]\n", encoding="utf-8")
+    assert load_settings(system_yaml=path, env_file=None).HOST_BLOCKED_EGRESS_PORTS == [25]
 
 
 def test_system_keys_read_from_yaml_only(tmp_path, monkeypatch):

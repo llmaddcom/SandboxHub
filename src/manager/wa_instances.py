@@ -263,6 +263,9 @@ class WorkAreaService:
         try:
             await self._manager.ensure_wa_networks()
             await self._manager.ensure_wa_gateway()
+            # 列不出容器就不算启动成功，由对账重试：按空清单走下去会删掉在跑实例的目录。
+            # 放在 cr-fs 之前，因为 ensure 只报一次「挂载已丢失」，之后再失败重试就读不到了
+            managed = [c for c in await self._manager.list_managed() if c.is_v2]
             mounts_lost = await self._fs.ensure()
             await self.netguard.apply()
         except Exception as exc:
@@ -270,7 +273,6 @@ class WorkAreaService:
                 f"v2 地基准备失败（v2 分配将返回 503，v1 不受影响）| err={exc}"
             )
             return
-        managed = [c for c in await self._manager.list_managed() if c.is_v2]
         await self._adopt(managed, mounts_lost=mounts_lost)
         await self._sweep_instance_dirs()
         self.started = True
@@ -1283,13 +1285,17 @@ class WorkAreaService:
         except Exception as exc:
             logger.warning(f"v2 网关 / netguard 保活失败 | err={exc}")
 
+        # 先取在册名单再列容器：列举期间才就绪的实例不在清单里，不能当成已经消失
+        registered = self.registry.list_ready()
         managed = [c for c in await self._manager.list_managed() if c.is_v2]
         now = datetime.now(tz=timezone.utc)
         running = {c.container_id: c for c in managed if c.status == "running"}
         for c in managed:
             if c.status != "running":
                 await self._manager.remove_container(c.container_id)
-        for instance in self.registry.list_ready():
+        for instance in registered:
+            if self.registry.get(instance.sandbox_id) is not instance or instance.status != "ready":
+                continue  # 期间已释放或停用；再清一遍会清到同工作区新实例的 /tmp
             info = instance.container_info
             actual = running.get(info.container_id) if info else None
             if actual is None:
