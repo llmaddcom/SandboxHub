@@ -181,7 +181,10 @@ RUN set -e; for f in /opt/sandbox-cli/*; do \
 # ===== 7. 复用与 desktop 同一套 app 代码（profile=code 时不加载 GUI 路由/依赖）=====
 COPY ubuntu/app/ /app/computer_use_demo/
 COPY code/entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh && mkdir -p /workspace
+# 操作服务以 cr-computerd 这个名字运行（原因见 entrypoint.sh，#91）；构建期用它真实导入一遍 app
+RUN chmod +x /entrypoint.sh && mkdir -p /workspace && \
+    ln -s "$(readlink -f "$(command -v python)")" /usr/local/bin/cr-computerd && \
+    cd /app && cr-computerd -c "import computer_use_demo.main"
 
 # ===== 7a. 断网现场 pip 快速失败 =====
 # B 端断网（createrole `sandbox.network_enabled=false`）时 pip install 卡到超时才报错（日志里一次 60s+），

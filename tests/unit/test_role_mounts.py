@@ -195,6 +195,8 @@ async def test_sidecar_mount_passes_exclusions_only_for_v2_self(monkeypatch) -> 
         tail = [a for i, a in enumerate(rclone) if a == "--exclude" or (i and rclone[i - 1] == "--exclude")]
         assert tail == expect
         assert ("--read-only" in rclone) == (spec.mode == "ro")
+        # 对象存储不存权限位，chmod +x 不生效：不带执行位的话技能目录里的脚本一律跑不起来（#37）
+        assert rclone[rclone.index("--file-perms") + 1] == "0755"
 
 
 async def test_sidecar_mount_command_is_configurable(monkeypatch) -> None:

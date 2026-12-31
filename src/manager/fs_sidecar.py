@@ -287,6 +287,8 @@ class FsSidecar:
         cmd = [
             "rclone", _mount_command(), remote, point,
             "--allow-other",
+            # 对象存储不存权限位，chmod 不生效；默认 0644 会让技能目录里的脚本都跑不起来（#37）
+            "--file-perms", "0755",
             "--vfs-cache-mode", settings.RCLONE_VFS_CACHE_MODE,
             "--vfs-cache-max-size", settings.RCLONE_VFS_CACHE_MAX_SIZE,
             "--vfs-write-back", settings.RCLONE_VFS_WRITE_BACK,

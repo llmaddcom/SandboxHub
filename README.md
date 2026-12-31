@@ -347,6 +347,8 @@ the destination atomically. Failures preserve an existing destination and remove
 temporary copy. Storage exhaustion during multipart parsing or destination writes
 returns 507 with the affected path. Incomplete multipart files are also closed on
 errors or cancelled uploads; the multipart fields and OpenAPI schema are unchanged.
+`write`, `create`, `replace` and `insert` also write a temporary sibling first and rename it into
+place, so a full disk leaves the old file as it was (#37).
 
 **Legacy form** (kept for a transition period): a body **without `wait`** blocks until the command
 ends, with `timeout` defaulting to 30s (max 300s), and the response still carries
@@ -720,6 +722,9 @@ A v2 acquire looks like:
  "inputs": [...], "context": {"env/INDEX.md": "..."},
  "workspace_files": {"AGENTS.md": "..."}}
 ```
+
+Files in role mounts always show as mode `0755` (rclone `--file-perms`): object storage keeps no
+mode bits, so `chmod` has no effect there, and scripts shipped in skills can be run directly (#37).
 
 The `self` mount may carry `"exclude": ["avatar/**", ".staging/**"]` (≤ 16 entries; a
 literal directory relative to `/self`, optionally ending in `/**`, a leading `/` allowed; no

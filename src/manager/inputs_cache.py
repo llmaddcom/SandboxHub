@@ -35,6 +35,7 @@ from src.manager.paths import public_error, require_id
 from src.models import InputFileSpec
 
 _CHUNK = 1024 * 1024
+_DOWNLOAD_CONCURRENCY = 4  # const(internal): 一次物化同时下载的 blob 数，本机 MinIO 实测小文件开到 8 个也不更快
 _SHA_HEX = frozenset("0123456789abcdef")
 MANIFEST = "inputs.json"
 SKIPPED = "inputs-skipped.json"
@@ -231,14 +232,35 @@ class InputsCache:
         返回 ``{"files", "bytes", "skipped"}``；``skipped`` 是没进视图的条目（``path`` / ``reason`` / ``message``）。
         """
         specs, skipped = partition_inputs(files)
-        blobs: dict[str, Path] = {}
-        for spec in specs:
-            try:
-                blobs[spec.path] = await self.ensure_blob(user_id, spec)
-            except InputEntryError as exc:
-                skipped.append(_skip(spec.path, exc.reason))
+        blobs, unavailable = await self._ensure_blobs(user_id, specs)
+        skipped += [_skip(spec.path, unavailable[spec.path]) for spec in specs if spec.path in unavailable]
         available = [spec for spec in specs if spec.path in blobs]
         return await asyncio.to_thread(self._sync_view, instance_dir, available, blobs, skipped)
+
+    async def _ensure_blobs(
+        self, user_id: str, specs: list[InputFileSpec]
+    ) -> tuple[dict[str, Path], dict[str, str]]:
+        """备齐清单里的 blob，几个同时下（#82）；返回（路径 → blob，取不到内容的路径 → 原因）。"""
+        blobs: dict[str, Path] = {}
+        unavailable: dict[str, str] = {}
+        pending = iter(specs)
+
+        async def worker() -> None:
+            for spec in pending:
+                try:
+                    blobs[spec.path] = await self.ensure_blob(user_id, spec)
+                except InputEntryError as exc:
+                    unavailable[spec.path] = exc.reason
+
+        tasks = [asyncio.create_task(worker()) for _ in range(min(len(specs), _DOWNLOAD_CONCURRENCY))]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        return blobs, unavailable
 
     def _sync_view(
         self, instance_dir: Path, specs: list[InputFileSpec], blobs: dict[str, Path], skipped: list[dict]
