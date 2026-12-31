@@ -9,6 +9,10 @@
 """
 
 import asyncio
+import errno
+import os
+import shutil
+import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -457,11 +461,32 @@ class EditTool:
         if (hidden := hidden_root_error(path)) is not None:
             raise ToolError(hidden)
         try:
-            path.write_text(file)
+            self._replace_content(path, file)
         except OSError as exc:
             raise ToolError(filesystem_error_detail(path, exc)) from exc
         except Exception as e:
             raise ToolError(f"写入 {path} 时遇到错误: {e}") from None
+
+    @staticmethod
+    def _replace_content(path: Path, file: str) -> None:
+        """先在同目录写好整份，再换上去：磁盘写满等原因没写完时，原来的文件原样还在（#37）。"""
+        target = path.resolve()  # 软链接改它指向的文件，链接本身保留
+        exists = target.exists()
+        if exists and not target.is_file():
+            target.write_text(file)  # 管道、设备直接写；目录照常报错
+            return
+        temporary = target.with_name(f".{uuid.uuid4().hex}.tmp")
+        try:
+            temporary.write_text(file)
+            if exists:
+                shutil.copymode(target, temporary)
+            os.replace(temporary, target)
+        except OSError as exc:
+            if exc.errno != errno.EBUSY:
+                raise
+            target.write_text(file)  # 单独挂载的文件（/etc/hosts、平台的只读文件）换不掉，直接写
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def _make_output(
         self,
