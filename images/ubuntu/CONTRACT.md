@@ -86,7 +86,7 @@ app 进程读取的全部环境变量如下（`grep -rnE "getenv|environ" images
 
 下面这些进了容器环境，app 自己不读，它们经终端会话传给租户进程：
 
-- `SANDBOX_LAYOUT`、`CR_SKILLS_DIR`、`CR_TOOLS_DIR`：布局信息，`src/manager/layouts.py` 的 `Layout.env()`。属于 createrole 的产品知识，迁走见 [#126](https://github.com/llmaddcom/SandboxHub/issues/126)（规划）。
+- `SANDBOX_LAYOUT`、`CR_SKILLS_DIR`、`CR_TOOLS_DIR`：布局信息，`src/manager/layouts.py` 的 `Layout.env()`。属于 createrole 的产品知识，迁走见 [#126](https://github.com/llmaddcom/SandboxHub/issues/126)（已关闭，暂不做）。
 - `TERM=dumb`、`NO_COLOR`、`PAGER=cat`、`GIT_PAGER`、`GH_PAGER`、`DEBIAN_FRONTEND`，桌面镜像另有代理变量：`src/manager/container_manager.py` 的 `_build_container_env`。
 - acquire 请求里的 `env`：同上，最后合并。
 
@@ -112,7 +112,7 @@ app 进程读取的全部环境变量如下（`grep -rnE "getenv|environ" images
 - 用途：app 把来源和开始时间写进 `<job_id>.origin`（`tools/bash.py` 的 `_write_origin`），`GET /api/terminal/activity` 回报任务清单时带出，编排据此知道后台任务是哪次会话、哪个回合启动的。
 - 缺失、不是 JSON 对象、或两个字段不都是字符串：该任务来源记为未知，命令照常执行（`routers/terminal.py` 的 `_origin`）。
 - app 把它当受信头，不校验来源。编排必须丢掉调用方自带的同名头再注入自己的值。本仓的做法：`src/proxy/forwarder.py` 的 `_SKIP_REQ_HEADERS` 过滤，`src/manager/wa_instances.py` 的 `origin_header` 生成，`src/routers/v2.py` 的 `proxy` 只在上述两个启动路径注入（`src/manager/wa_jobs.py` 的 `TERMINAL_START_PATHS`）。
-- 字段名 `session_id`、`turn_id` 是 createrole 的业务身份。改成不透明归属键见 [#127](https://github.com/llmaddcom/SandboxHub/issues/127)（规划）。
+- 字段名 `session_id`、`turn_id` 是 createrole 的业务身份。改成不透明归属键见 [#127](https://github.com/llmaddcom/SandboxHub/issues/127)（已关闭，暂不做）。
 
 ## 6. 卷与目录
 
