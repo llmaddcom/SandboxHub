@@ -8,7 +8,7 @@
 
 | 项 | 现状 | 出处 |
 | --- | --- | --- |
-| 启动命令 | `python -m uvicorn computer_use_demo.main:app --host 0.0.0.0 --port 8000` | `images/code/entrypoint.sh`、`images/ubuntu/scripts/entrypoint.sh` |
+| 启动命令 | code 镜像 `cr-computerd -m computer_use_demo`（`cr-computerd` 是 Python 解释器的软链接，换名字是为了不被沙盒里的 `pkill python`、`pkill -f uvicorn` 连带停掉，#91）；桌面镜像 `python -m uvicorn computer_use_demo.main:app --host 0.0.0.0 --port 8000`。两者都监听 `0.0.0.0:8000` | `images/code/entrypoint.sh`、`images/ubuntu/app/__main__.py`、`images/ubuntu/scripts/entrypoint.sh` |
 | PID 1 | `dumb-init` 包住入口脚本，回收僵尸进程 | 两个 Dockerfile 的 `ENTRYPOINT` |
 | 工作目录 | 入口依赖镜像的 `WORKDIR`（code 镜像 `/app`，桌面镜像 `/root`）找到 `computer_use_demo` 包，编排不能改容器工作目录；终端的初始目录另由 `SANDBOX_CWD` 决定 | `images/code/Dockerfile`、`images/ubuntu/Dockerfile`、`src/manager/container_manager.py`（`_run_wa_container_sync` 的注释） |
 | 用户 | root。两个镜像都没有 `USER` 指令；桌面镜像的启动脚本还会调用 `sudo` | 两个 Dockerfile、`images/ubuntu/scripts/entrypoint.sh`、`xvnc_startup.sh` |
