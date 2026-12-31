@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 from dataclasses import replace
 from datetime import datetime
@@ -218,6 +219,36 @@ def test_manifest_level_errors_still_raise():
     ):
         with pytest.raises(ValueError):
             validate_inputs(specs)
+
+
+async def test_materialize_downloads_missing_blobs_concurrently(cache_and_client):
+    """第一次取电脑要下整个云盘，逐个下太慢（#82）：几个文件同时在下，跳过的条目仍按清单顺序报。"""
+    cache, client, root = cache_and_client
+    together = threading.Barrier(4, timeout=5)  # 凑不齐 4 个同时在下就超时报错
+    original = client.get_object
+
+    def get_object(bucket, key):
+        together.wait()
+        return original(bucket, key)
+
+    client.get_object = get_object
+    specs = [_spec(f"{i}.txt", f"data-{i}".encode()) for i in range(8)]
+    for i, s in enumerate(specs):
+        if i not in (1, 6):
+            client.objects[(s.bucket, s.key)] = f"data-{i}".encode()
+    result = await cache.materialize(root / "instances" / "sb_1", "u1", specs)
+    assert result["files"] == 6
+    assert [item["path"] for item in result["skipped"]] == ["1.txt", "6.txt"]
+
+
+async def test_materialize_stops_downloading_after_storage_failure(cache_and_client):
+    """对象存储不可达时整份清单报错，剩下的不再逐个去试。"""
+    cache, client, root = cache_and_client
+    client.get_object = MagicMock(side_effect=ConnectionError("down"))
+    specs = [_spec(f"{i}.txt", f"data-{i}".encode()) for i in range(200)]
+    with pytest.raises(InputsError):
+        await cache.materialize(root / "instances" / "sb_1", "u1", specs)
+    assert client.get_object.call_count < 20
 
 
 async def test_materialize_replaces_changed_version(cache_and_client):
