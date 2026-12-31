@@ -38,11 +38,11 @@ SandboxHub :8088  ─── warm pool ──→  Ubuntu Container
 
 | Product knowledge still in this repo | Where it goes |
 | --- | --- |
-| Role mount targets hard-coded in the orchestrator | [#124](https://github.com/llmaddcom/SandboxHub/issues/124) (in progress: acquire mounts carry `target`, capabilities report `mount_targets`) |
-| The rest of the layout: `/mnt/drive`, `/opt/cr`, read-only workspace file names, `CR_*` env | [#126](https://github.com/llmaddcom/SandboxHub/issues/126) (planned) |
-| Business identities: `user_id` / `role_id` / `session_id` / `turn_id`, per-role and per-user quota, the job-origin header fields | [#127](https://github.com/llmaddcom/SandboxHub/issues/127) (planned) |
-| Direct access to platform storage (the orchestrator holds `MINIO_*` credentials) | [#128](https://github.com/llmaddcom/SandboxHub/issues/128) (planned, depends on [#39](https://github.com/llmaddcom/SandboxHub/issues/39)) |
-| Product files baked into the images | [#46](https://github.com/llmaddcom/SandboxHub/issues/46) (closed), [#65](https://github.com/llmaddcom/SandboxHub/issues/65) |
+| Role mount targets hard-coded in the orchestrator | [#124](https://github.com/llmaddcom/SandboxHub/issues/124) (closed: acquire mounts carry `target`, capabilities report `mount_targets`) |
+| The rest of the layout: `/mnt/drive`, `/opt/cr`, read-only workspace file names, `CR_*` env | [#126](https://github.com/llmaddcom/SandboxHub/issues/126) (closed, not scheduled) |
+| Business identities: `user_id` / `role_id` / `session_id` / `turn_id`, per-role and per-user quota, the job-origin header fields | [#127](https://github.com/llmaddcom/SandboxHub/issues/127) (closed, not scheduled) |
+| Direct access to platform storage (the orchestrator holds `MINIO_*` credentials) | [#128](https://github.com/llmaddcom/SandboxHub/issues/128) (closed, not scheduled) |
+| Product files baked into the images | [#46](https://github.com/llmaddcom/SandboxHub/issues/46), [#65](https://github.com/llmaddcom/SandboxHub/issues/65) (both closed) |
 | Migration leftovers: `/v1/sandboxes/*`, `/v2/admin/files-cutover`, `/v2/admin/drain` | [#129](https://github.com/llmaddcom/SandboxHub/issues/129) (planned) |
 
 The decision is recorded in [#118](https://github.com/llmaddcom/SandboxHub/issues/118). The backend side is [llmaddcom/createrole_com_api#1322](https://github.com/llmaddcom/createrole_com_api/issues/1322) and its ADR 0055 (computer backend contract).

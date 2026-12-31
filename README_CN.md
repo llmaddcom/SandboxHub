@@ -38,11 +38,11 @@ SandboxHub :8088  ─── 预热池 ──→  Ubuntu 容器
 
 | 仍留在本仓的产品知识 | 去向 |
 | --- | --- |
-| 编排层写死角色挂载位置 | [#124](https://github.com/llmaddcom/SandboxHub/issues/124)（进行中：acquire 挂载项带 `target`，capabilities 报 `mount_targets`） |
-| 其余布局：`/mnt/drive`、`/opt/cr`、工作区只读文件名、`CR_*` env | [#126](https://github.com/llmaddcom/SandboxHub/issues/126)（规划） |
-| 业务身份：`user_id` / `role_id` / `session_id` / `turn_id`、按角色与按用户的配额、任务来源头的字段 | [#127](https://github.com/llmaddcom/SandboxHub/issues/127)（规划） |
-| 直连平台存储（编排层持有 `MINIO_*` 凭据） | [#128](https://github.com/llmaddcom/SandboxHub/issues/128)（规划，依赖 [#39](https://github.com/llmaddcom/SandboxHub/issues/39)） |
-| 镜像里的产品件 | [#46](https://github.com/llmaddcom/SandboxHub/issues/46)（已关闭）、[#65](https://github.com/llmaddcom/SandboxHub/issues/65) |
+| 编排层写死角色挂载位置 | [#124](https://github.com/llmaddcom/SandboxHub/issues/124)（已关闭：acquire 挂载项带 `target`，capabilities 报 `mount_targets`） |
+| 其余布局：`/mnt/drive`、`/opt/cr`、工作区只读文件名、`CR_*` env | [#126](https://github.com/llmaddcom/SandboxHub/issues/126)（已关闭，暂不做） |
+| 业务身份：`user_id` / `role_id` / `session_id` / `turn_id`、按角色与按用户的配额、任务来源头的字段 | [#127](https://github.com/llmaddcom/SandboxHub/issues/127)（已关闭，暂不做） |
+| 直连平台存储（编排层持有 `MINIO_*` 凭据） | [#128](https://github.com/llmaddcom/SandboxHub/issues/128)（已关闭，暂不做） |
+| 镜像里的产品件 | [#46](https://github.com/llmaddcom/SandboxHub/issues/46)、[#65](https://github.com/llmaddcom/SandboxHub/issues/65)（均已关闭） |
 | 迁移遗留：`/v1/sandboxes/*`、`/v2/admin/files-cutover`、`/v2/admin/drain` | [#129](https://github.com/llmaddcom/SandboxHub/issues/129)（规划） |
 
 定稿记录在 [#118](https://github.com/llmaddcom/SandboxHub/issues/118)。后端侧对应 [llmaddcom/createrole_com_api#1322](https://github.com/llmaddcom/createrole_com_api/issues/1322) 与其 ADR 0055（电脑后端契约）。
