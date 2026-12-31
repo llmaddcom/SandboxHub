@@ -286,6 +286,7 @@ v2 的 `GET /v2/work-areas/{id}/jobs` 每条任务同样带这四个结果字段
 `POST /api/file/view` 支持 `max_chars`（默认 16000）与 `column`（默认 0）。返回 `path`、`next_offset`、`next_column`、`truncated` 与 `total_lines`；后者仅读到文件末尾时可知，否则为 null。按返回位置继续，超长单行可能仍在同一 `next_offset`，须同时传回 `next_column`。读取在后台线程中逐片进行，不将整文件载入内存；页正文不再叠加固定截断，调用方也应保留该分页结果。旧客户端仍可从正文末尾取得准确续读参数。二进制文件（前 8 KiB 含 NUL 字节，或是 zip/OLE2/PDF 文件头）直接返回 400，`detail` 为 `查看文件失败: binary_file: <路径> 是二进制文件，不能按文本查看（codec can't decode）`，不再返回带行号的乱码。
 
 `POST /api/file/upload` 默认无业务大小上限；Hub 流式转发请求，容器从 multipart 暂存文件以 1MiB 片段复制，在同目录临时文件写完后原子替换。失败会清理临时副本，保留旧目标。multipart 解析暂存及目标写入阶段的磁盘/文件系统配额不足均返回 507 并指出路径；失败或取消上传也会关闭未完成的暂存文件，原 multipart 字段及 OpenAPI schema 不变。实际可用容量取决于 Docker 数据盘和 MinIO。multipart 暂存、原子写入及 rclone 待回写缓存仍需实际可用空间。
+`write`、`create`、`replace`、`insert` 同样先写同目录临时文件再替换，磁盘写满时旧文件原样还在（#37）。
 `POST /api/terminal/restart` 会 kill 当前 job 并复位 cwd / 环境变量。
 
 **旧形态**（过渡期保留）：请求体**不带 `wait`** 即阻塞至命令结束，`timeout` 默认 30s（上限
@@ -467,6 +468,7 @@ Ubuntu 容器对外暴露 40+ REST 接口和 30+ MCP 工具，主要分类：
 - `GET /v2/capabilities` 上报 `computer_policy: 1` 与 `protocol`（终端等待 120 秒、超时 300 秒、输出首尾各 25600 字节，procs 读取等待与字节上限，`/jobs` 长轮询上限，view 页长 256..1000000，context 64 个文件 / 单个 1 MiB，workspace 文件 1 MiB，文件列表上限、指纹批量 128、self 排除 16，inputs 路径 1024 字符 / 单段 255 字节）。声明在 `src/protocol.py`，容器侧的值由 `tests/unit/test_protocol.py` 与 `images/ubuntu/app` 逐项对比。等待类超出会被截断，inputs 超出只跳过该条目，其余超出即拒绝。旧后端仍可读 `limits` 兼容块（不下发时的实际值，全 0）。
 - 被跳过的 inputs（#133）：单个条目用不了只跳过它自己，其余照常投影、实例照建，不再让整台创建失败。acquire 回应和 `GET /v2/sandboxes/{id}` 的 `effective.inputs.skipped`、`PUT /v2/sandboxes/{id}/inputs` 回应的 `skipped` 逐条给出 `{path, reason, message}`，`path` 与请求里的原样一致；`reason` 为 `path_too_long`、`segment_too_long`、`control_chars`、`object_missing`（对象不存在）或 `content_mismatch`（大小或 sha256 与清单不符）。它描述当前视图：复用实例且不带 `inputs` 时照样报出，换新清单后重算，`[]` = 没有跳过。清单本身的错误（绝对路径、`.` / `..`、重复、文件兼作目录、哈希格式不对）仍回 400 `invalid_inputs`；对象存储读不到回 422 `inputs_unavailable`，可重试。
 - 文件时间（#70）：inputs 每个条目可带 `modified_at`（UTC ISO 8601 字符串，如 `2026-12-24T03:15:00Z`），投影出的文件以它为修改时间，`ls -lt`、`find -newer` 的顺序才与平台一致。没带就不动文件现有的时间，认不出则忽略并记日志。同一用户内容相同的多个条目在宿主上是同一个文件，共用一个时间。
+- 角色目录里的文件一律显示为 `0755`（rclone `--file-perms`）：对象存储不存权限位，`chmod` 在那里不生效，技能自带的脚本可以直接执行（#37）。
 - `GET /v2/capabilities` 上报 `mount_targets: 1`：v2 acquire 的每个角色挂载项可带 `"target": "/绝对路径"`，即平台指定的容器内挂载位置（只在 `mount_targets >= 1` 时才发；不带则沿用默认的 `/self`、`/self/diary`）。须是规范化的绝对路径（每段只含 `[A-Za-z0-9._-]`，不含 `.`、`..`，没有多余或结尾的 `/`，不超过 255 字符）；不得落在 `/workspace`、`/mnt/drive`、`/opt/cr`、`/tmp` 之内或盖住它们，不得落在容器系统目录（`/proc`、`/sys`、`/dev`、`/etc`、`/usr`、`/bin`、`/sbin`、`/lib`、`/lib64`、`/boot`、`/run`、`/var`、`/root`）之内；挂载之间可以父子叠加，不能相同；布局 v1 不收。不合规回 400 `invalid_mount`。只要有挂载带了 `target`，`SANDBOX_READONLY_ROOTS`、`SANDBOX_HIDDEN_ROOTS`（`self` 位置下的各排除目录）与 `CR_SKILLS_DIR`（`<self 位置>/skills`）就按实际位置给出；`target` 变了按挂载变化处理，重建实例。
 
 ---

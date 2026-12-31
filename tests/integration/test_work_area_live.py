@@ -26,7 +26,7 @@ from dataclasses import replace
 import httpx
 import pytest
 
-from src.computer_policy import ComputerLimits, JobLimits
+from src.computer_policy import ComputerLimits, JobLimits, Quota
 from src.config import REPO_ROOT, settings
 
 pytestmark = pytest.mark.skipif(
@@ -35,7 +35,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 RAND = uuid.uuid4().hex[:6]
-IMAGE_CODE = os.environ.get("LIVE_IMAGE_CODE", "sandbox-code:2026.12.24-1")
+IMAGE_CODE = os.environ.get("LIVE_IMAGE_CODE", "sandbox-code:2026.12.31-1")
 IMAGE_FS = os.environ.get("LIVE_IMAGE_FS", "sandbox-fs:2026.12.15-1")
 GW_PORT = 18555
 # 测试里所有命令都受这个上限约束（平台对每个 job 生效），单条命令须远短于它
@@ -173,8 +173,8 @@ async def test_work_area_isolation_end_to_end(live):
             mounts=[skills, notes],
             inputs=[InputFileSpec("docs/brief.txt", bucket, blob_key, sha, len(doc))],
             context={"README.md": "# 工作区说明\n"},
-            # 电脑策略随 acquire 下发（#111）：后台 job 最长存活 JOB_MAX 秒
-            limits=ComputerLimits(jobs=JobLimits(max_lifetime_seconds=JOB_MAX)),
+            # 电脑策略随 acquire 下发（#111）：后台 job 最长存活 JOB_MAX 秒，每个数字人最多 2 个实例
+            limits=ComputerLimits(jobs=JobLimits(max_lifetime_seconds=JOB_MAX), quota=Quota(max_per_role=2)),
             **kw,
         )
 
@@ -537,6 +537,17 @@ async def test_work_area_layout_v2_end_to_end(live):
         assert "Input/output error" not in out, out
         assert "EIO" not in out and out.count("XATTR") == 2, out
         assert "I am R1" in out, out
+
+        # #37：角色目录里的脚本能直接执行（对象存储不存权限位，靠挂载参数给执行位）
+        code, out = await _sh(
+            a, "printf '#!/bin/bash\\necho RUN_OK\\n' > /self/skills/run-37.sh && /self/skills/run-37.sh; "
+            "rm -f /self/skills/run-37.sh",
+        )
+        assert "RUN_OK" in out, out
+
+        # #91：停自己的 Python 程序不会连操作服务一起停掉，后台任务还在
+        code, out = await _sh(a, "sleep 8 & pkill python; pkill -f uvicorn; jobs -r")
+        assert "sleep 8" in out, out
 
         # ── 3. 只读位置写不进（终端与文件接口都一样），读写位置可写 ─────────────
         for path in (
